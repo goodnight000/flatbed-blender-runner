@@ -6,10 +6,12 @@ the bpy datablock it made, takes **raw for any other Blender property, and leave
 beside it. Units: metres, degrees, film frames from 0; colours "#rrggbb" (sRGB) or (r, g, b) linear.
 """
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import random
+import re
 import sys
 
 import bmesh
@@ -26,18 +28,22 @@ __all__ = [
     "array", "scatter",
     "key", "spin",
     "film", "lens", "on_frame",
+    "model", "hdri", "surface", "place_on_anchor", "auto_frame", "apply_grade",
 ]
 
 _PKG = os.path.dirname(os.path.realpath(__file__))
 # Object name -> (file, line) of the script line that made it, for findings at a line.
 CREATED = {}
 _HOOKS = {}
+# model root name -> the kit modules model() loaded for it (bundled kit/*.py), for the script's own use.
+_KITS = {}
 
 
 def _reset():
     """Called by the runner before every load: nothing from the last scene survives."""
     CREATED.clear()
     _HOOKS.clear()
+    _KITS.clear()
 
 
 def _caller():
@@ -89,6 +95,45 @@ def _v(x):
 
 def _obj(x):
     return bpy.data.objects[x] if isinstance(x, str) else x
+
+
+_GEOM = ("MESH", "CURVE", "FONT", "SURFACE", "META", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL")
+
+
+def _each(x):
+    """One object, a name, or a list/tuple/set of them, as a list of objects."""
+    return [_obj(o) for o in (x if isinstance(x, (list, tuple, set)) else [x])]
+
+
+def _unique(items):
+    seen, out = set(), []
+    for o in items:
+        if o.name not in seen:
+            seen.add(o.name)
+            out.append(o)
+    return out
+
+
+def _parts(x):
+    """What an argument stands for: an Empty with children (a model's root) is its geometry, in order;
+    anything else (a mesh, a light, a childless Empty) is itself. Takes an object, a name or a list."""
+    out = []
+    for o in _each(x):
+        geo = [c for c in o.children_recursive if c.type in _GEOM] if o.type == "EMPTY" else []
+        shown = [c for c in geo if not c.hide_render]
+        out += shown or geo or [o]
+    return _unique(out)
+
+
+def _material_targets(x):
+    """The objects a material goes on: an object that takes one is itself; a root is every part that does."""
+    out = []
+    for o in _each(x):
+        if o.data is not None and hasattr(o.data, "materials"):
+            out.append(o)
+        else:
+            out += [c for c in o.children_recursive if c.data is not None and hasattr(c.data, "materials")]
+    return _unique(out)
 
 
 def _rad(r):
@@ -205,18 +250,20 @@ def camera(at=(0, -8, 2), aim=(0, 0, 1), lens=50, focus=None, fstop=2.8, clip=(0
 
 
 def _corners(objs):
+    """World-space box corners of what `objs` stand for: a root's parts, and the instances an object makes."""
     bpy.context.view_layer.update()
     dg = bpy.context.evaluated_depsgraph_get()
+    roots = _unique([r for o in objs for r in _each(o)])
+    parts = _unique([p for r in roots for p in _parts(r)])
     pts = []
-    for o in objs:
-        o = _obj(o)
+    for o in parts:
         ev = o.evaluated_get(dg)
-        if o.type in ("MESH", "CURVE", "FONT", "SURFACE", "META", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL"):
+        if o.type in _GEOM:
             pts += [ev.matrix_world @ Vector(c) for c in ev.bound_box]
         else:
             pts.append(o.matrix_world.translation.copy())
     # Only objects that instance things (a text's own mesh is a depsgraph instance too).
-    names = {_obj(o).name for o in objs if _obj(o).instance_type != "NONE" or any(m.type in ("NODES", "PARTICLE_SYSTEM") for m in _obj(o).modifiers)}
+    names = {o.name for o in roots + parts if o.instance_type != "NONE" or any(m.type in ("NODES", "PARTICLE_SYSTEM") for m in o.modifiers)}
     for inst in dg.object_instances if names else ():
         if inst.is_instance and inst.parent and inst.parent.original.name in names:
             pts += [inst.matrix_world @ Vector(c) for c in inst.object.bound_box]
@@ -539,7 +586,7 @@ def _set_input(node, k, v):
 def look(preset="matte", color=None, name=None, on=None, **inputs):
     """A material from a preset, with any Principled input by name (roughness=0.2, coat_weight=1).
 
-    on= assigns it to objects (an object, a name or a list), replacing their materials."""
+    on= assigns it to objects (an object, a name or a list; a model's root means all its parts), replacing their materials."""
     if preset not in _LOOKS:
         raise ValueError("look %r: presets are %s" % (preset, ", ".join(_LOOKS)))
     base, settings = _LOOKS[preset]
@@ -562,15 +609,21 @@ def look(preset="matte", color=None, name=None, on=None, **inputs):
     m.roughness = float(vals.get("roughness", 0.5))
     m.metallic = float(vals.get("metallic", 0.0))
     if on is not None:
-        for ob in on if isinstance(on, (list, tuple)) else [on]:
-            ob = _obj(ob)
-            if ob.data is None or not hasattr(ob.data, "materials"):
-                raise TypeError("%s (%s) cannot take a material" % (ob.name, ob.type))
-            ob.data.materials.clear()
-            ob.data.materials.append(m)
-            for s in ob.material_slots:
-                s.link = "DATA"
+        _assign(m, on)
     return m
+
+
+def _assign(m, on):
+    """Put `m` on what `on` stands for (objects, names, or a model's root), replacing their materials."""
+    targets = _material_targets(on)
+    if not targets:
+        raise TypeError("%s cannot take a material: nothing in it has material slots" % ", ".join("%s (%s)" % (o.name, o.type) for o in _each(on)))
+    for ob in targets:
+        ob.data.materials.clear()
+        ob.data.materials.append(m)
+        for s in ob.material_slots:
+            s.link = "DATA"
+    return targets
 
 
 def _as_material(target):
@@ -970,6 +1023,21 @@ def text(body, at=(0, 0, 1), size=1.0, depth=0.1, bevel=0.02, font=None, align="
 # ------------------------------------------------------------------------------ instancing
 
 
+def _family(s):
+    """A source and, for a model's root, the parts that make it up."""
+    return [s] + list(s.children_recursive) if s.type == "EMPTY" and s.children else [s]
+
+
+def _unit(s, name):
+    """A collection holding one source whole; its offset is the source's origin, so an instance sits at its point."""
+    coll = bpy.data.collections.new(name)
+    for o in _family(s):
+        coll.objects.link(o)
+    bpy.context.view_layer.update()
+    coll.instance_offset = s.matrix_world.translation
+    return coll
+
+
 def _instances(sources, pts, scales, rots, name, picks=None):
     """One object holding len(pts) instances (geometry nodes). Each render evaluates them again (render.instance_costs)."""
     import numpy as np
@@ -988,19 +1056,31 @@ def _instances(sources, pts, scales, rots, name, picks=None):
     g.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     gi, go = g.nodes.new("NodeGroupInput"), g.nodes.new("NodeGroupOutput")
     iop = g.nodes.new("GeometryNodeInstanceOnPoints")
-    if len(sources) == 1:
+    whole = any(len(_family(s)) > 1 for s in sources)
+    if len(sources) == 1 and not whole:
         src = g.nodes.new("GeometryNodeObjectInfo")
         src.inputs["Object"].default_value = sources[0]
         src.inputs["As Instance"].default_value = True
         g.links.new(src.outputs["Geometry"], iop.inputs["Instance"])
+    elif len(sources) == 1:
+        # A model's root and its parts: one collection, instanced as a whole.
+        src = g.nodes.new("GeometryNodeCollectionInfo")
+        src.inputs["Collection"].default_value = _unit(sources[0], name + " sources")
+        src.inputs["Separate Children"].default_value = False
+        src.inputs["Reset Children"].default_value = False
+        g.links.new(src.outputs["Instances"], iop.inputs["Instance"])
     else:
         coll = bpy.data.collections.new(name + " sources")
-        for s in sources:
-            coll.objects.link(s)
+        for i, s in enumerate(sources):
+            if whole:
+                # Every source in a collection of its own, so the pick index is the source's index.
+                coll.children.link(_unit(s, "%s %d" % (name, i)))
+            else:
+                coll.objects.link(s)
         src = g.nodes.new("GeometryNodeCollectionInfo")
         src.inputs["Collection"].default_value = coll
         src.inputs["Separate Children"].default_value = True
-        src.inputs["Reset Children"].default_value = True
+        src.inputs["Reset Children"].default_value = not whole
         g.links.new(src.outputs["Instances"], iop.inputs["Instance"])
         iop.inputs["Pick Instance"].default_value = True
         p = me.attributes.new("pick", "INT", "POINT")
@@ -1016,8 +1096,9 @@ def _instances(sources, pts, scales, rots, name, picks=None):
     g.links.new(iop.outputs["Instances"], go.inputs[0])
     ob.modifiers.new(name, "NODES").node_group = g
     for s in sources:
-        s.hide_render = True
-        s.hide_set(True)
+        for o in _family(s):
+            o.hide_render = True
+            o.hide_set(True)
     return ob
 
 
@@ -1251,6 +1332,8 @@ def _build_film(sc):
         bpy.data.node_groups.remove(old)
     if not (fg or hook or any(f.get(k) for k in ("grade", "bloom", "vignette", "aberration", "distortion"))):
         sc.compositing_node_group = None
+        if sc.get("montage_grade"):
+            _install_grade(sc, sc["montage_grade"])
         return
     t = bpy.data.node_groups.new("Montage film", "CompositorNodeTree")
     t.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
@@ -1295,6 +1378,8 @@ def _build_film(sc):
     out = t.nodes.new("NodeGroupOutput")
     t.links.new(img, out.inputs[0])
     sc.compositing_node_group = t
+    if sc.get("montage_grade"):
+        _install_grade(sc, sc["montage_grade"])
 
 
 def lens(cam=None, kind="fisheye", fov=180, source=None, **inputs):
@@ -1346,3 +1431,770 @@ def on_frame(fn):
     bpy.app.handlers.frame_change_pre.append(handler)
     fn(sc, sc.frame_current - sc.frame_start)
     return handler
+
+
+# ------------------------------------------------------------------------------ assets (§19)
+
+_MESH_EXT = (".glb", ".gltf", ".fbx")
+_IMG_EXT = (".png", ".jpg", ".jpeg", ".exr", ".hdr", ".tif", ".tiff", ".webp", ".bmp", ".tga")
+
+
+def _slug(s):
+    return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-") or "asset"
+
+
+def _info_of(folder):
+    f = os.path.join(folder, "asset.json")
+    if not os.path.isfile(f):
+        return {}
+    with open(f, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _role_files(folder, info, *roles):
+    """Files asset.json lists under these roles, as absolute paths that exist."""
+    out = []
+    for e in info.get("files", []):
+        if isinstance(e, dict) and e.get("role") in roles and e.get("path"):
+            f = os.path.join(folder, e["path"])
+            if os.path.isfile(f):
+                out.append(f)
+    return out
+
+
+def _glob(folder, *patterns):
+    import glob
+
+    out = []
+    for pat in patterns:
+        out += sorted(glob.glob(os.path.join(folder, pat)))
+    return out
+
+
+def _model_file(folder, info):
+    found = _role_files(folder, info, "blend", "mesh", "model")
+    found = found or _glob(folder, "assets/*.blend", "*.blend", *("assets/*" + e for e in _MESH_EXT), *("*" + e for e in _MESH_EXT))
+    if not found:
+        raise FileNotFoundError("model(): no .blend, .glb, .gltf or .fbx in %s (and no asset.json file with role blend or mesh)" % folder)
+    return found[0]
+
+
+def _kit_files(folder, info, model_file):
+    found = _role_files(folder, info, "kit")
+    if not found:
+        here = os.path.dirname(model_file)
+        for d in dict.fromkeys([folder, here, os.path.dirname(here)]):
+            found += _glob(d, "kit/*.py")
+    seen, out = set(), []
+    for f in found:
+        r = os.path.realpath(f)
+        if r not in seen and not os.path.basename(f).startswith("_"):
+            seen.add(r)
+            out.append(f)
+    return out
+
+
+def _append_blend(fp, collection):
+    """Append (never link) a collection, or every collection, or the loose objects of a .blend into the scene."""
+    before = set(bpy.data.libraries)
+    with bpy.data.libraries.load(fp, link=False) as (src, dst):
+        if collection:
+            if collection not in src.collections:
+                raise KeyError('%s has no collection "%s"; it has %s' % (os.path.basename(fp), collection, ", ".join(src.collections) or "none"))
+            dst.collections = [collection]
+        elif src.collections:
+            dst.collections = list(src.collections)
+        else:
+            dst.objects = list(src.objects)
+    # Blender 5.2 keeps an empty Library record for an append: remove only the ones this call made.
+    for lib in set(bpy.data.libraries) - before:
+        if not lib.users_id:
+            bpy.data.libraries.remove(lib)
+    colls = [c for c in dst.collections if c is not None]
+    if colls:
+        inner = {ch.name for c in colls for ch in c.children_recursive}
+        tops = [c for c in colls if c.name not in inner]
+        for c in tops:
+            _sc().collection.children.link(c)
+        return _unique([o for c in tops for o in c.all_objects])
+    objs = [o for o in dst.objects if o is not None]
+    for o in objs:
+        if not o.users_collection:
+            _sc().collection.objects.link(o)
+    return objs
+
+
+def _import_mesh(fp):
+    """glTF or FBX through Blender's importer; the objects it made."""
+    seen = {o.name for o in bpy.data.objects}
+    ext = os.path.splitext(fp)[1].lower()
+    if ext in (".glb", ".gltf"):
+        res = bpy.ops.import_scene.gltf(filepath=fp)
+    elif hasattr(bpy.ops.import_scene, "fbx"):
+        res = bpy.ops.import_scene.fbx(filepath=fp)
+    else:
+        res = bpy.ops.wm.fbx_import(filepath=fp)
+    if "FINISHED" not in res:
+        raise RuntimeError("model(): Blender's importer did not read %s" % fp)
+    return [o for o in bpy.data.objects if o.name not in seen]
+
+
+def _isolate(objs):
+    """Materials and light data this load owns: one copy per source material, so two loads of one file
+    never share a material (the kit's finish, tint or glow on one never shows on the other)."""
+    copies = {}
+    for o in objs:
+        if o.type == "LIGHT" and o.data is not None and o.data.users > 1:
+            o.data = o.data.copy()
+        for s in o.material_slots:
+            m = s.material
+            if m is None:
+                continue
+            if m.name not in copies:
+                c = m.copy()
+                c.use_fake_user = False
+                copies[m.name] = c
+            s.link = "OBJECT"
+            s.material = copies[m.name]
+
+
+def _bounds(x):
+    """World box (lo, hi) of the evaluated geometry of `x` and what is below it, instances included,
+    from vertices (a box's corners overshoot a turned part). Hidden-for-render geometry is left out."""
+    import numpy as np
+
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    family = set()
+    for o in _each(x):
+        family.add(o.name)
+        family.update(c.name for c in o.children_recursive)
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    for inst in dg.object_instances:
+        e = inst.object
+        owner = inst.parent.original if inst.is_instance and inst.parent else e.original
+        hidden = owner.hide_render if inst.is_instance else e.hide_render
+        if owner.name not in family or hidden or e.type not in ("MESH", "CURVE", "SURFACE", "FONT", "META"):
+            continue
+        me = e.data if e.type == "MESH" else e.to_mesh()
+        try:
+            if me is None or not len(me.vertices):
+                continue
+            v = np.empty(len(me.vertices) * 3, dtype=np.float64)
+            me.vertices.foreach_get("co", v)
+        finally:
+            if e.type != "MESH":
+                e.to_mesh_clear()
+        m = np.array(inst.matrix_world)
+        w = v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+        lo, hi = np.minimum(lo, w.min(axis=0)), np.maximum(hi, w.max(axis=0))
+    if not np.isfinite(lo[2]):
+        raise ValueError("no visible evaluated geometry in %s" % ", ".join(o.name for o in _each(x)))
+    return Vector(lo), Vector(hi)
+
+
+def _kit_target(root):
+    for o in [root] + list(root.children_recursive):
+        if o.get("role") == "root" or o.get("set_id") is not None:
+            return o
+    return root
+
+
+def _bound(target):
+    return bool(target.get("montage_kit_bound")) or any(o.animation_data is not None and len(o.animation_data.drivers) for o in [target] + list(target.children_recursive))
+
+
+def _wire_kits(root, files, raw):
+    """Load each bundled kit, bind it to the model once, and hand it its set_<name> settings."""
+    target = _kit_target(root)
+    mods = []
+    for f in files:
+        spec = importlib.util.spec_from_file_location("montage_kit_%s" % _slug(os.path.splitext(os.path.basename(f))[0]).replace("-", "_"), f)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mods.append(mod)
+        if callable(getattr(mod, "bind", None)) and not _bound(target):
+            mod.bind(target)
+            target["montage_kit_bound"] = True
+        for k in list(raw):
+            fn = getattr(mod, "set_" + k, None)
+            if callable(fn):
+                v = raw.pop(k)
+                fn(target, **v) if isinstance(v, dict) else fn(target, v)
+    if mods:
+        _KITS[root.name] = mods
+    bpy.context.view_layer.update()
+
+
+_UP = {"z": 0.0, "y": 90.0, "-y": -90.0}
+
+
+def model(path, at=(0, 0, 0), rotate=(0, 0, 0), fit=None, up=None, scale=None, name=None, **raw):
+    """A model (.blend, .glb, .gltf, .fbx, or an asset folder) as one root Empty, its box's bottom centre at `at`."""
+    fp = _here(path)
+    if not os.path.exists(fp):
+        raise FileNotFoundError("model(): %s does not exist" % fp)
+    folder = fp if os.path.isdir(fp) else None
+    info = _info_of(folder or os.path.dirname(fp))
+    mf = _model_file(folder, info) if folder else fp
+    collection = raw.pop("collection", None) or info.get("collection")
+    ext = os.path.splitext(mf)[1].lower()
+    if ext == ".blend":
+        new = _append_blend(mf, collection)
+    elif ext in _MESH_EXT:
+        new = _import_mesh(mf)
+    else:
+        raise ValueError("model(): %s is not a .blend, .glb, .gltf or .fbx" % mf)
+    if not new:
+        raise ValueError("model(): %s has nothing to load" % os.path.basename(mf))
+    asset = info.get("id") or _slug(os.path.basename(folder) if folder else os.path.splitext(os.path.basename(mf))[0])
+    title = name or collection or (_slug(asset.split(":")[-1].split("/")[-1]))
+    inside = {o.name for o in new}
+    tops = [o for o in new if o.parent is None or o.parent.name not in inside]
+    if len(tops) == 1 and tops[0].type == "EMPTY":
+        root = tops[0]
+        if name:
+            root.name = name
+    else:
+        root = _link(bpy.data.objects.new(title, None))
+        root.empty_display_type = "PLAIN_AXES"
+        for o in tops:
+            o.parent = root
+    bpy.context.view_layer.update()
+    _isolate(new)
+    root["montage_asset"] = asset
+    _wire_kits(root, _kit_files(folder or os.path.dirname(mf), info, mf), raw)
+    # World-space steps about the origin, then one translation: the box's bottom centre lands on `at`.
+    if up is not None:
+        if up not in _UP:
+            raise ValueError("model(up=%r): use %s" % (up, ", ".join(repr(k) for k in _UP)))
+        root.matrix_world = Matrix.Rotation(math.radians(_UP[up]), 4, "X") @ root.matrix_world
+    k = 1.0
+    if fit is not None:
+        lo, hi = _bounds(root)
+        d = hi - lo
+        if isinstance(fit, (int, float)):
+            k = fit / max(d)
+        else:
+            ratios = [f / d[i] for i, f in enumerate(fit) if f is not None and d[i] > 1e-9]
+            if not ratios:
+                raise ValueError("model(fit=%r): give a size for an axis the model has extent on" % (fit,))
+            k = min(ratios)
+    if scale is not None:
+        k *= scale
+    if k != 1.0:
+        root.matrix_world = Matrix.Scale(k, 4) @ root.matrix_world
+    if any(rotate):
+        root.matrix_world = _rad(rotate).to_matrix().to_4x4() @ root.matrix_world
+    lo, hi = _bounds(root)
+    root.matrix_world = Matrix.Translation(Vector(at) - Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))) @ root.matrix_world
+    bpy.context.view_layer.update()
+    root["montage_scale"] = k
+    root["montage_parts"] = json.dumps([o.name for o in _parts(root)])
+    c = _caller()
+    if c:
+        for o in [root] + list(root.children_recursive):
+            CREATED[o.name] = c
+    _raw([root], raw)
+    return root
+
+
+def _image_file(path, kinds):
+    fp = _here(path)
+    if os.path.isdir(fp):
+        info = _info_of(fp)
+        f = (_role_files(fp, info, *kinds) or [f for f in _glob(fp, "*", "assets/*") if f.lower().endswith((".exr", ".hdr"))] or [None])[0]
+        if f is None:
+            raise FileNotFoundError("no .exr or .hdr in %s (and no asset.json file with role %s)" % (fp, kinds[0]))
+        return f, info.get("id") or _slug(os.path.basename(fp))
+    if not os.path.isfile(fp):
+        raise FileNotFoundError("%s does not exist" % fp)
+    info = _info_of(os.path.dirname(fp))
+    return fp, info.get("id") or _slug(os.path.splitext(os.path.basename(fp))[0])
+
+
+def hdri(path, strength=1.0, rotate=0, visible=True, name=None, **raw):
+    """An equirectangular EXR/HDR as the world, turned about Z; visible=False shows the camera a flat colour."""
+    fp, asset = _image_file(path, ("hdri",))
+    bg_color = raw.pop("bg_color", "#14161c")
+    w = _world()
+    nt = w.node_tree
+    out = _clear(nt, "OUTPUT_WORLD")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Rotation"].default_value[2] = math.radians(rotate)
+    env = nt.nodes.new("ShaderNodeTexEnvironment")
+    env.image = bpy.data.images.load(fp, check_existing=True)
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = strength
+    nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+    nt.links.new(mp.outputs["Vector"], env.inputs["Vector"])
+    nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+    if visible:
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    else:
+        flat = nt.nodes.new("ShaderNodeBackground")
+        flat.inputs["Color"].default_value = rgba(bg_color)
+        flat.inputs["Strength"].default_value = 1.0
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs["Fac"])
+        nt.links.new(bg.outputs["Background"], mix.inputs[1])
+        nt.links.new(flat.outputs["Background"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+    if name:
+        w.name = name
+    w["montage_asset"] = asset
+    w["montage_hdri"] = json.dumps({"asset": asset, "file": fp, "strength": float(strength), "rotate": float(rotate), "visible": bool(visible)})
+    _raw([w], raw)
+    return w
+
+
+# Map roles by file name: Poly Haven's (_diff_, _nor_gl_, _rough_, _arm_...) and the usual others.
+_MAP_NAMES = (
+    ("normal_gl", r"nor(mal)?_?gl|normal_?opengl"), ("normal_dx", r"nor(mal)?_?dx|normal_?directx"),
+    ("arm", r"arm"), ("roughness", r"rough(ness)?"), ("metallic", r"metal(lic|ness)?"), ("ao", r"ao|occlusion"),
+    ("height", r"disp(lacement)?|height"), ("opacity", r"alpha|opacity"),
+    ("base_color", r"diff(use)?|base_?colou?r|albedo|colou?r"), ("normal_gl", r"nor(mal)?"),
+)
+_MAP_PREFER = (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".webp", ".tga", ".bmp")
+
+
+def _map_files(folder, info):
+    """{role: file} for a scanned surface: asset.json's roles first, then names."""
+    maps = {}
+    for e in info.get("files", []):
+        if isinstance(e, dict) and e.get("role") in {r for r, _ in _MAP_NAMES} and e.get("path"):
+            f = os.path.join(folder, e["path"])
+            if os.path.isfile(f):
+                maps.setdefault(e["role"], f)
+    for f in _glob(folder, "*", "textures/*", "maps/*"):
+        ext = os.path.splitext(f)[1].lower()
+        if ext not in _MAP_PREFER:
+            continue
+        stem = "_" + "_".join(t for t in re.split(r"[^a-z0-9]+", os.path.splitext(os.path.basename(f))[0].lower()) if t) + "_"
+        for role, pat in _MAP_NAMES:
+            if role not in maps and re.search("_(%s)_" % pat, stem):
+                maps[role] = f
+                break
+    return maps
+
+
+def _surface_library(lib, matname, inputs, name):
+    """A material from a .blend library (Pack 11), appended as an independent copy."""
+    slug = matname.removeprefix("mat:")
+    before = set(bpy.data.libraries)
+    with bpy.data.libraries.load(lib, link=False) as (src, dst):
+        if slug not in src.materials:
+            raise KeyError('%s has no material "%s"; it has %s' % (os.path.basename(lib), slug, ", ".join(list(src.materials)[:12]) or "none"))
+        dst.materials = [slug]
+    orig = dst.materials[0]
+    for lb in set(bpy.data.libraries) - before:
+        if not lb.users_id:
+            bpy.data.libraries.remove(lb)
+    m = orig.copy()
+    m.use_fake_user = False
+    if m.asset_data:
+        m.asset_clear()
+    if orig.users <= (1 if orig.use_fake_user else 0):
+        bpy.data.materials.remove(orig)
+    m.name = name or slug
+    nodes_ = m.node_tree.nodes if m.node_tree else {}
+    vault = {"color": "VAULT_TINT", "tint": "VAULT_TINT", "roughness": "VAULT_ROUGHNESS", "emission": "VAULT_EMISSION"}
+    rest = {}
+    for k, v in inputs.items():
+        node = nodes_.get(vault.get(k, ""))
+        if node is None:
+            rest[k] = v
+            continue
+        node.outputs[0].default_value = rgba(v) if vault[k] == "VAULT_TINT" else float(v)
+        if vault[k] == "VAULT_TINT":
+            m.diffuse_color = rgba(v)
+    if rest:
+        p = next((n for n in nodes_ if n.type == "BSDF_PRINCIPLED"), None)
+        if p is None:
+            raise KeyError("%s has no Principled shader to set %s on; set %s" % (m.name, ", ".join(rest), ", ".join(sorted(set(vault)))))
+        for k, v in rest.items():
+            _set_input(p, k, v)
+    return m
+
+
+def _surface_maps(maps, asset, nm, scale, displace, uvless, inputs):
+    """A Principled material wired from scanned maps."""
+    key = hashlib.sha256(repr((sorted(maps.items()), scale, displace, uvless, sorted(inputs.items()))).encode("utf-8")).hexdigest()
+    m = bpy.data.materials.get(nm)
+    if m is not None and m.get("montage_surface_key") == key:
+        return m
+    m = m or bpy.data.materials.new(nm)
+    m.use_nodes = True
+    nt = m.node_tree
+    out = _clear(nt, "OUTPUT_MATERIAL")
+    p = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(p.outputs["BSDF"], out.inputs["Surface"])
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (scale, scale, scale)
+    nt.links.new(tc.outputs["Generated" if uvless else "UV"], mp.inputs["Vector"])
+
+    def image(role, srgb=False):
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = bpy.data.images.load(maps[role], check_existing=True)
+        n.image.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
+        if uvless:
+            n.projection, n.projection_blend = "BOX", 0.2
+        nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+        return n
+
+    def link(a, b):
+        nt.links.new(a, b)
+
+    link(image("base_color", True).outputs["Color"], p.inputs["Base Color"])
+    arm = None
+    for role, sock in (("roughness", "Roughness"), ("metallic", "Metallic")):
+        if role in maps:
+            link(image(role).outputs["Color"], p.inputs[sock])
+        elif "arm" in maps:
+            arm = arm or nt.nodes.new("ShaderNodeSeparateColor")
+            if not arm.inputs["Color"].is_linked:
+                link(image("arm").outputs["Color"], arm.inputs["Color"])
+            link(arm.outputs["Green" if role == "roughness" else "Blue"], p.inputs[sock])
+    if "opacity" in maps:
+        link(image("opacity").outputs["Color"], p.inputs["Alpha"])
+    normal = None
+    if "normal_gl" in maps or "normal_dx" in maps:
+        nm_ = nt.nodes.new("ShaderNodeNormalMap")
+        if "normal_gl" in maps:
+            link(image("normal_gl").outputs["Color"], nm_.inputs["Color"])
+        else:
+            sep = nt.nodes.new("ShaderNodeSeparateColor")
+            link(image("normal_dx").outputs["Color"], sep.inputs["Color"])
+            flip = nt.nodes.new("ShaderNodeMath")
+            flip.operation = "SUBTRACT"
+            flip.inputs[0].default_value = 1.0
+            link(sep.outputs["Green"], flip.inputs[1])
+            com = nt.nodes.new("ShaderNodeCombineColor")
+            link(sep.outputs["Red"], com.inputs["Red"])
+            link(flip.outputs["Value"], com.inputs["Green"])
+            link(sep.outputs["Blue"], com.inputs["Blue"])
+            link(com.outputs["Color"], nm_.inputs["Color"])
+        normal = nm_.outputs["Normal"]
+    if "height" in maps:
+        h = image("height")
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Distance"].default_value = 0.02
+        link(h.outputs["Color"], bump.inputs["Height"])
+        if normal is not None:
+            link(normal, bump.inputs["Normal"])
+        normal = bump.outputs["Normal"]
+        if displace > 0:
+            d = nt.nodes.new("ShaderNodeDisplacement")
+            d.inputs["Scale"].default_value = displace
+            link(h.outputs["Color"], d.inputs["Height"])
+            link(d.outputs["Displacement"], out.inputs["Displacement"])
+            if hasattr(m, "displacement_method"):
+                m.displacement_method = "BOTH"
+    if normal is not None:
+        link(normal, p.inputs["Normal"])
+    for k, v in inputs.items():
+        _set_input(p, k, v)
+    m["montage_surface_key"] = key
+    m["montage_maps"] = json.dumps(sorted(maps))
+    return m
+
+
+def surface(path, on=None, scale=1.0, displace=0.0, name=None, **inputs):
+    """A scanned surface: a folder of PBR maps (by role or file name), or a material from a .blend library."""
+    fp = _here(path)
+    frag = None
+    if "#" in fp and not os.path.exists(fp):
+        fp, frag = fp.rsplit("#", 1)
+    if not os.path.exists(fp):
+        raise FileNotFoundError("surface(): %s does not exist" % fp)
+    folder = fp if os.path.isdir(fp) else os.path.dirname(fp)
+    info = _info_of(folder)
+    asset = info.get("id") or _slug(os.path.basename(folder))
+    lookup = frag or inputs.pop("material", None) or info.get("materialName") or info.get("material")
+    lib = fp if fp.lower().endswith(".blend") else None
+    maps = {}
+    if lib is None:
+        maps = _map_files(fp, info) if os.path.isdir(fp) else {"base_color": fp}
+        if not maps:
+            lib = (_role_files(fp, info, "library", "blend") or _glob(fp, "assets/*.blend", "*.blend") or [None])[0]
+            if lib is None:
+                raise FileNotFoundError("surface(): no maps or .blend material library in %s" % fp)
+    if lib is not None:
+        lookup = lookup or (str(info["id"]).split(":", 1)[1] if ":" in str(info.get("id", "")) else None) or name
+        if not lookup:
+            raise ValueError("surface(): say which material of %s: surface(%r, material='name') or '%s#name'" % (os.path.basename(lib), path, path))
+        m = _surface_library(lib, lookup, inputs, name)
+        asset = info.get("id") or "%s#%s" % (asset, lookup.removeprefix("mat:"))
+    else:
+        if "base_color" not in maps:
+            raise ValueError("surface_incomplete: missing base_color in %s; found %s" % (fp, ", ".join(sorted(maps)) or "no maps"))
+        targets = _material_targets(on) if on is not None else []
+        uvless = any(o.type == "MESH" and not o.data.uv_layers for o in targets)
+        ident = hashlib.sha256(repr((fp, scale, displace, uvless, sorted(inputs.items()))).encode("utf-8")).hexdigest()[:8]
+        m = _surface_maps(maps, asset, name or "%s %s" % (_slug(asset)[:40], ident), scale, displace, uvless, inputs)
+    m["montage_asset"] = asset
+    if on is not None:
+        _assign(m, on)
+    return m
+
+
+def place_on_anchor(ob, set_root, anchor_name="anchor_hero", z_align=True):
+    """Moves `ob` onto a set's anchor: box centred on it, resting on its plane (z_align=False: just its origin)."""
+    ob, root = _obj(ob), _obj(set_root)
+    a = next((o for o in root.children_recursive if o.get("anchor_id") == anchor_name or o.name == anchor_name), None)
+    if a is None:
+        names = [o.get("anchor_id") or o.name for o in root.children_recursive if o.get("anchor_id") is not None]
+        raise KeyError('no anchor "%s" in %s; anchors: %s' % (anchor_name, root.name, ", ".join(names) or "none"))
+    bpy.context.view_layer.update()
+    target = a.matrix_world.translation.copy()
+    mat = ob.matrix_world.copy()
+    if z_align:
+        lo, hi = _bounds(ob)
+        pivot = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    else:
+        pivot = mat.translation.copy()
+    mat.translation += target - pivot
+    ob.matrix_world = mat
+    bpy.context.view_layer.update()
+    return ob
+
+
+def _slopes(cam, aspect):
+    """The frame's edges as slopes (x over depth, y over depth): (left, right), (bottom, top)."""
+    scene = _sc()
+    scratch = None
+    if aspect is not None:
+        if not math.isfinite(aspect) or aspect <= 0:
+            raise ValueError("auto_frame(aspect=%r): must be positive" % aspect)
+        scratch = bpy.data.scenes.new("Projection scratch")
+        scratch.render.resolution_x = scratch.render.resolution_y = 1000
+        if aspect >= 1:
+            scratch.render.pixel_aspect_x = aspect
+        else:
+            scratch.render.pixel_aspect_y = 1 / aspect
+    try:
+        v = cam.data.view_frame(scene=scratch or scene)
+        return [(min(p[i] / -p.z for p in v), max(p[i] / -p.z for p in v)) for i in (0, 1)]
+    finally:
+        if scratch:
+            bpy.data.scenes.remove(scratch)
+
+
+def auto_frame(targets, cam=None, fill=0.72, margin=0.08, aspect=None):
+    """Dollies the camera to the least distance where targets fill `fill` of the frame, equal space each side."""
+    if hasattr(targets, "type") and targets.type == "CAMERA" and not (hasattr(cam, "type") and cam.type == "CAMERA"):
+        targets, cam = cam, targets
+    cam = _obj(cam) if cam is not None else _sc().camera
+    if cam is None or cam.type != "CAMERA":
+        raise ValueError("auto_frame() needs a camera: call camera() first")
+    if cam.data.type != "PERSP":
+        raise ValueError("auto_frame() needs a perspective camera; this one is %s" % cam.data.type)
+    if not (0 < fill <= 1 and 0 <= margin < 0.5):
+        raise ValueError("auto_frame: fill must be in (0, 1] and margin in [0, 0.5)")
+    pts = _corners(targets if isinstance(targets, (list, tuple, set)) else [targets])
+    if not pts:
+        raise ValueError("auto_frame(): nothing to frame")
+    bpy.context.view_layer.update()
+    origin = sum(pts, Vector()) / len(pts)
+    track = [c for c in cam.constraints if c.type in ("TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK")]
+    if track:
+        # A camera that follows something is re-aimed at the targets' middle, as frame() does.
+        d = origin - cam.matrix_world.translation
+        q = (d if d.length > 1e-6 else Vector((0, 1, 0))).to_track_quat("-Z", "Y")
+        for c in track:
+            cam.constraints.remove(c)
+        cam.matrix_world = Matrix.Translation(cam.matrix_world.translation) @ q.to_matrix().to_4x4()
+        bpy.context.view_layer.update()
+    q = cam.matrix_world.to_quaternion()
+    qi = q.inverted()
+    p = [qi @ (v - origin) for v in pts]
+    slopes = _slopes(cam, aspect)
+    fraction = min(fill, (1 - 2 * margin) * (1 - 2e-6))
+
+    def interval(i, f, d):
+        l, r = slopes[i]
+        mid, half = (l + r) / 2, (r - l) * f / 2
+        return max(v[i] - (mid + half) * (d - v.z) for v in p), min(v[i] - (mid - half) * (d - v.z) for v in p)
+
+    d = max(v.z for v in p)
+    for i, (l, r) in enumerate(slopes):
+        mid, half = (l + r) / 2, (r - l) * fraction / 2
+        d = max(d, (max(v[i] + (mid + half) * v.z for v in p) - min(v[i] + (mid - half) * v.z for v in p)) / (2 * half))
+    depth = [d - v.z for v in p]
+    if min(depth) <= 1e-7:
+        raise ValueError("auto_frame(): a target is at the camera, or has no depth")
+    xy = []
+    for i in range(2):
+        # On the axis that does not limit the fit, equal clearance on both sides.
+        lo, hi = 0.0, fraction
+        for _ in range(42):
+            f = (lo + hi) / 2
+            a, b = interval(i, f, d)
+            lo, hi = (f, hi) if a > b else (lo, f)
+        a, b = interval(i, hi, d)
+        xy.append((a + b) / 2)
+    m = cam.matrix_world.copy()
+    m.translation = origin + q @ Vector((xy[0], xy[1], d))
+    cam.matrix_world = m
+    cam.data.clip_start = min(cam.data.clip_start, min(depth) * 0.5)
+    cam.data.clip_end = max(cam.data.clip_end, max(depth) * 1.05)
+    bpy.context.view_layer.update()
+    inv = cam.matrix_world.normalized().inverted()
+    local = [inv @ v for v in pts]
+    uv = [[(v[i] / -v.z - l) / (r - l) for v in local] for i, (l, r) in enumerate(slopes)]
+    x0, x1, y0, y1 = min(uv[0]), max(uv[0]), min(uv[1]), max(uv[1])
+    if min(x0, 1 - x1, y0, 1 - y1) < margin - 1e-6:
+        raise ValueError("auto_frame(): the targets are too far from the origin for the margin to hold in single precision")
+    return {
+        "min_x": x0, "max_x": x1, "min_y": y0, "max_y": y1, "width_frac": x1 - x0, "height_frac": y1 - y0,
+        "clipped": min(x0, y0) < -1e-6 or max(x1, y1) > 1 + 1e-6 or any(not cam.data.clip_start <= -v.z <= cam.data.clip_end for v in local),
+    }
+
+
+# Five scene-linear grades (Pack 14): a curve on the combined channel, per-channel offsets, and optics.
+_GRADE_PRESETS = ("apple_clean_studio", "dark_keynote_glare", "documentary_film", "technical_blueprint", "warm_editorial")
+_GRADE_CURVES = {
+    _GRADE_PRESETS[0]: [(0.08, 0.079), (0.35, 0.382), (0.72, 0.757), (1, 0.978)],
+    _GRADE_PRESETS[1]: [(0, 0.0025), (0.045, 0.032), (0.18, 0.154), (0.52, 0.511), (0.85, 0.87)],
+    _GRADE_PRESETS[2]: [(0, 0.005), (0.08, 0.073), (0.32, 0.343), (0.75, 0.752), (1, 0.956)],
+    _GRADE_PRESETS[3]: [(0, 0.003), (0.06, 0.056), (0.22, 0.229), (0.56, 0.592), (0.88, 0.896)],
+    _GRADE_PRESETS[4]: [(0, 0.007), (0.08, 0.089), (0.35, 0.38), (0.77, 0.785), (1, 0.985)],
+}
+_GRADE_CHANNELS = {
+    _GRADE_PRESETS[2]: [[(0.065, 0.056), (0.6, 0.637)], [(0.065, 0.069), (0.6, 0.61)], [(0.065, 0.075), (0.6, 0.567)]],
+    _GRADE_PRESETS[3]: [[(0.12, 0.103), (0.65, 0.623)], [(0.12, 0.12), (0.65, 0.653)], [(0.12, 0.144), (0.65, 0.694)]],
+    _GRADE_PRESETS[4]: [[(0.08, 0.085), (0.55, 0.635), (0.86, 0.916)], [(0.08, 0.082), (0.55, 0.575)], [(0.08, 0.077), (0.55, 0.464), (0.86, 0.785)]],
+}
+
+
+def _grade_node(t, kind, label, x, y=0):
+    n = t.nodes.new(kind)
+    n.label, n.location, n.width = label, (x, y), 190
+    return n
+
+
+def _grade_curve(curve, values):
+    for x, y in values:
+        if x in (0, 1):
+            pt = curve.points[0 if x == 0 else -1]
+            pt.location = (x, y)
+        else:
+            pt = curve.points.new(x, y)
+        pt.handle_type = "AUTO_CLAMPED"
+
+
+def _grade_tree(name):
+    for t in bpy.data.node_groups:
+        if t.get("montage_grade") == name:
+            return t
+    t = bpy.data.node_groups.new(name, "CompositorNodeTree")
+    for direction in ("INPUT", "OUTPUT"):
+        t.interface.new_socket(name="Image", in_out=direction, socket_type="NodeSocketColor")
+    src = _grade_node(t, "NodeGroupInput", "Scene linear", 0).outputs["Image"]
+
+    def glare(a, kind, label, x, threshold, strength, size, tint):
+        n = _grade_node(t, "CompositorNodeGlare", label, x)
+        for k, v in {"Type": kind, "Quality": "High", "Threshold": threshold, "Strength": strength, "Size": size, "Tint": (*tint, 1.0)}.items():
+            n.inputs[k].default_value = v
+        if kind == "Streaks":
+            n.inputs["Streaks"].default_value, n.inputs["Fade"].default_value, n.inputs["Color Modulation"].default_value = 4, 0.77, 0.0
+        t.links.new(a, n.inputs["Image"])
+        return n.outputs["Image"]
+
+    def mix(a, b, mode, fac, x, label):
+        n = _grade_node(t, "ShaderNodeMix", label, x)
+        n.data_type, n.blend_type = "RGBA", mode
+        n.inputs[0].default_value = fac
+        t.links.new(a, n.inputs[6])
+        t.links.new(b, n.inputs[7])
+        return n.outputs[2]
+
+    out = src
+    if name == _GRADE_PRESETS[0]:
+        out = glare(out, "Fog Glow", "Diffusion, specular only", 250, 1.42, 0.041, 0.23, (1, 1, 1))
+    if name == _GRADE_PRESETS[1]:
+        out = glare(out, "Streaks", "Four-point optical star", 250, 1.05, 0.23, 0.32, (1, 0.98, 0.94))
+        out = glare(out, "Fog Glow", "Hot core diffusion", 490, 1.32, 0.064, 0.29, (1, 1, 1))
+    if name == _GRADE_PRESETS[2]:
+        out = glare(out, "Fog Glow", "Warm highlight halation", 250, 0.84, 0.11, 0.25, (1, 0.30, 0.12))
+    n = _grade_node(t, "CompositorNodeCurveRGB", "Print density and colour separation", 750)
+    t.links.new(out, n.inputs["Image"])
+    n.mapping.initialize()
+    n.mapping.use_clip = False
+    _grade_curve(n.mapping.curves[3], _GRADE_CURVES[name])
+    for c, values in zip(n.mapping.curves, _GRADE_CHANNELS.get(name, [])):
+        _grade_curve(c, values)
+    n.mapping.update()
+    out = n.outputs["Image"]
+    if name in (_GRADE_PRESETS[1], _GRADE_PRESETS[2]):
+        coords = _grade_node(t, "CompositorNodeImageCoordinates", "Image-space coordinates", 300, -390)
+        t.links.new(src, coords.inputs["Image"])
+        if name == _GRADE_PRESETS[1]:
+            rad = _grade_node(t, "ShaderNodeVectorMath", "Distance from optical centre", 550, -390)
+            rad.operation = "DISTANCE"
+            rad.inputs[1].default_value = (0.5, 0.5, 0)
+            t.links.new(coords.outputs["Normalized"], rad.inputs[0])
+            ramp = _grade_node(t, "ShaderNodeValToRGB", "Soft corner falloff", 790, -390)
+            ramp.color_ramp.interpolation = "EASE"
+            a, b = ramp.color_ramp.elements
+            a.position, a.color, b.position, b.color = 0.24, (1, 1, 1, 1), 0.72, (0.85, 0.85, 0.85, 1)
+            t.links.new(rad.outputs["Value"], ramp.inputs[0])
+            out = mix(out, ramp.outputs[0], "MULTIPLY", 1.0, 1060, "Lens falloff")
+        else:
+            noise = _grade_node(t, "ShaderNodeTexWhiteNoise", "One sample per pixel", 580, -390)
+            noise.noise_dimensions = "2D"
+            t.links.new(coords.outputs["Pixel"], noise.inputs["Vector"])
+            out = mix(out, noise.outputs["Value"], "SOFT_LIGHT", 0.060, 1060, "Fine emulsion grain")
+    if name == _GRADE_PRESETS[3]:
+        n = _grade_node(t, "CompositorNodeFilter", "Low-amplitude edge print", 1060)
+        n.inputs["Type"].default_value, n.inputs["Factor"].default_value = "Diamond Sharpen", 0.062
+        t.links.new(out, n.inputs["Image"])
+        out = n.outputs[0]
+    dest = _grade_node(t, "NodeGroupOutput", "Graded negative", 1320)
+    t.links.new(out, dest.inputs["Image"])
+    t["montage_grade"] = name
+    t.use_fake_user = True
+    return t
+
+
+def _install_grade(sc, preset):
+    """Put the grade before the compositor group's active output, whatever feeds it (fog, film): once."""
+    grade = _grade_tree(preset)
+    t = sc.compositing_node_group
+    if not t:
+        t = bpy.data.node_groups.new(sc.name + " compositor", "CompositorNodeTree")
+        t.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        sc.compositing_node_group = t
+    dest = next((n for n in t.nodes if n.type == "GROUP_OUTPUT" and n.is_active_output), None) or _grade_node(t, "NodeGroupOutput", "Final image", 700)
+    sock = dest.inputs.get("Image") or next((s for s in dest.inputs if s.type == "RGBA"), None)
+    if sock is None:
+        raise ValueError("apply_grade(): the scene's compositor group has no colour output")
+    up = sock.links[0].from_socket if sock.is_linked else None
+    if up is not None and up.node.get("montage_grade_node"):
+        up.node.node_tree = grade
+        return up.node
+    up = up or _grade_node(t, "CompositorNodeRLayers", "Beauty", 80).outputs["Image"]
+    n = _grade_node(t, "CompositorNodeGroup", "Grade", 400)
+    n.node_tree = grade
+    n["montage_grade_node"] = True
+    t.links.new(up, n.inputs["Image"])
+    t.links.new(n.outputs["Image"], sock)
+    return n
+
+
+def apply_grade(preset="apple_clean_studio", scene=None):
+    """One of five scene-linear photographic grades, ahead of the view transform; reapplying swaps it."""
+    if isinstance(preset, bpy.types.Scene):
+        preset, scene = (scene if isinstance(scene, str) else "apple_clean_studio"), preset
+    if preset not in _GRADE_PRESETS:
+        raise ValueError("apply_grade %r: use %s" % (preset, ", ".join(_GRADE_PRESETS)))
+    sc = _obj_scene(scene)
+    sc["montage_grade"] = preset
+    return _install_grade(sc, preset)
+
+
+def _obj_scene(scene):
+    return bpy.data.scenes[scene] if isinstance(scene, str) else (scene or _sc())

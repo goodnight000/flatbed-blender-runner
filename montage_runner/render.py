@@ -488,6 +488,151 @@ def seek(scene, frame):
     return time.perf_counter() - t0
 
 
+def gpu_ready():
+    """Whether Blender's GPU module is set up in this process. Until it is, Blender evaluates
+    subdivision on the CPU, and from then on on the GPU (Preferences, GPU subdivision), which draws
+    the same meshes a few levels apart (up to 17 on 30 subdivided spheres, Blender 5.3 on llvmpipe).
+    The loop's first render in a fresh process sets it up, so its later frames go through the GPU;
+    one call evaluates an unchanging mesh once, so a range that started in one call before the GPU
+    was set up drew every frame as the loop drew its first."""
+    return _renderer() is not None
+
+
+class FramesMissing(Exception):
+    """One render call ended without an image for every frame of its range."""
+
+    def __init__(self, missing, result):
+        super().__init__("frames with no image: %s" % missing[:10])
+        self.missing = missing
+        self.result = result
+
+
+class RenderCancelled(Exception):
+    """One render call did not finish (for example Blender returned CANCELLED) although every
+    expected frame file was written and renamed."""
+
+    def __init__(self, result):
+        super().__init__("render call did not finish: %s" % (", ".join(result) or "nothing"))
+        self.result = result
+
+
+class NamingFailed(Exception):
+    """A frame of one call was written but could not be given its film name."""
+
+    def __init__(self, frame, error, delivered=()):
+        super().__init__("frame %d: %s: %s" % (frame, type(error).__name__, error))
+        self.frame = frame
+        self.error = error
+        self.delivered = list(delivered)
+
+
+def render_range(scene, first, n, out_dir, film_first, saver):
+    """Render scene frames first .. first + n - 1 in one render(animation=True), as
+    f<film_first + k, 6 digits>.png in out_dir, each given its name as soon as Blender has written it
+    (the daemon counts f*.png for progress, and Blender's "Fra:" lines extend the deadline as they
+    do in the loop). Only for a film that asked (loop.py). The scene's own frame range is never
+    changed; afterwards on success the scene is at the range's last frame, where the loop leaves it,
+    and on error the scene stays where Blender left it. Returns (paths, stages) with stages summed
+    over the frames as the loop sums them: seek (the previous frame's write to render_pre), evaluate
+    (render_pre to the first render status) and capture (to the frame's write). Raises NamingFailed
+    when a frame could not be renamed (carrying the first error and the film frames delivered),
+    FramesMissing when a frame has no image after the call, and RenderCancelled when every expected
+    frame file exists but Blender did not return FINISHED."""
+    if n < 2:
+        raise ValueError("one call is for two frames or more; a single frame renders with render_frame")
+    install_handlers()
+    r = scene.render
+    clock = time.perf_counter
+    st = {"seek": 0.0, "evaluate": 0.0, "capture": 0.0}
+    cur = {}
+    last = [clock()]
+    failed = []
+    delivered = []
+    placeholders = []
+    end = first + n - 1
+
+    def target(f):
+        return os.path.join(out_dir, "f%06d.png" % (film_first + f - first))
+
+    def on_pre(*_a):
+        cur.clear()
+        cur["pre"] = clock()
+
+    def on_stats(*_a):
+        if "pre" in cur and "stats" not in cur:
+            cur["stats"] = clock()
+
+    def on_write(sc, *_a):
+        f = sc.frame_current
+        if failed:
+            return
+        try:
+            os.replace(r.frame_path(frame=f), target(f))
+        except Exception as e:  # noqa: BLE001 - Blender prints and drops what a handler raises
+            failed.append((film_first + f - first, e))
+            # The call cannot be stopped from a handler; with use_overwrite off it skips every frame
+            # whose file already exists, so best-effort empty files ask Blender to skip the rest.
+            for g in range(f + 1, end + 1):
+                try:
+                    p = r.frame_path(frame=g)
+                    open(p, "wb").close()
+                    placeholders.append(p)
+                except Exception:  # noqa: BLE001 - keep the first error even if placeholders fail
+                    break
+            return
+        delivered.append(film_first + f - first)
+        t = clock()
+        pre = cur.get("pre", last[0])
+        stats = cur.get("stats", pre)
+        st["seek"] += pre - last[0]
+        st["evaluate"] += stats - pre
+        st["capture"] += t - stats
+        last[0] = t
+        cur.clear()
+
+    hooks = ((bpy.app.handlers.render_pre, on_pre), (bpy.app.handlers.render_stats, on_stats), (bpy.app.handlers.render_write, on_write))
+    for lst, fn in hooks:
+        lst.append(fn)
+    try:
+        # Blender's own names first (r<scene frame>), renamed to the film's by on_write: the daemon reads only f*.png.
+        saver.set(r, "filepath", os.path.join(out_dir, "r######"))
+        saver.set(r, "use_file_extension", True)
+        # Off, so a frame whose file exists is skipped (on_write's stop); out_dir starts empty.
+        saver.set(r, "use_overwrite", False)
+        saver.set(r, "use_placeholder", False)
+        # An animation call writes nothing with save_output off, where a still with write_still did.
+        if hasattr(r, "save_output"):
+            saver.set(r, "save_output", True)
+        try:
+            result = bpy.ops.render.render(animation=True, frame_start=first, frame_end=end)
+        except RuntimeError:
+            # A write Blender itself fails after a rename already failed: the rename came first and is the error to report.
+            if not failed:
+                raise
+            result = set()
+    finally:
+        for lst, fn in hooks:
+            while fn in lst:
+                lst.remove(fn)
+        for p in placeholders:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    if failed:
+        raise NamingFailed(failed[0][0], failed[0][1], delivered)
+    frames = [target(first + k) for k in range(n)]
+    missing = [film_first + k for k, p in enumerate(frames) if not os.path.exists(p)]
+    if missing:
+        raise FramesMissing(missing, sorted(result))
+    if "FINISHED" not in result:
+        raise RenderCancelled(sorted(result))
+    if scene.frame_current != end:
+        scene.frame_set(end)
+    return frames, st
+
+
 def render_frame(scene, frame, out, saver):
     """Render scene frame `frame` to `out`. Returns (seek, evaluate, capture) seconds. Presets
     are applied after the frame is evaluated, and their caps mute the animation that would undo them."""

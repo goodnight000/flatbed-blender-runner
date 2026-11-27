@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The scene as data an agent can reason about before it spends a render."""
+import json
 import math
 import os
 from fractions import Fraction
@@ -10,6 +11,7 @@ from mathutils import Vector
 
 from . import render as R
 
+GEOMETRY = ("MESH", "CURVE", "FONT", "SURFACE", "META", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL")
 RANK = {"in": 0, "partly": 1, "out": 2, "behind": 3, None: 4}
 
 
@@ -85,7 +87,21 @@ def _object(scene, cam, ob, dg):
         d["parent"] = ob.parent.name
     if ob.hide_render:
         d["hiddenInRender"] = True
-    if ob.type in ("MESH", "CURVE", "FONT", "SURFACE", "META", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL"):
+    asset = ob.get("montage_asset")
+    if asset is not None:
+        d["asset"] = str(asset)
+    parts = [c for c in ob.children_recursive if c.type in GEOMETRY and not c.hide_render] if ob.type == "EMPTY" and asset is not None else []
+    if parts:
+        # A model's root is its whole geometry: the box and the place in frame are the parts', together.
+        d["parts"] = len(parts)
+        pts = [p for c in parts for p in _corners(c, dg)]
+        d["box"] = {"min": r3([min(p[i] for p in pts) for i in range(3)]), "max": r3([max(p[i] for p in pts) for i in range(3)])}
+        where, fbox = placement(scene, cam, pts)
+        if where:
+            d["frame"] = where
+        if fbox:
+            d["frameBox"] = fbox
+    elif ob.type in GEOMETRY:
         pts = _corners(ob, dg)
         d["box"] = {"min": r3([min(p[i] for p in pts) for i in range(3)]), "max": r3([max(p[i] for p in pts) for i in range(3)])}
         where, fbox = placement(scene, cam, pts)
@@ -161,6 +177,8 @@ def describe(scene, roots, limit=60):
         bg = next((n for n in w.node_tree.nodes if n.type == "BACKGROUND"), None)
         if bg:
             world = {"color": r3(bg.inputs["Color"].default_value[:3]), "strength": round(bg.inputs["Strength"].default_value, 3)}
+    if w is not None and w.get("montage_hdri"):
+        world = dict(world or {}, hdri=json.loads(w["montage_hdri"]))
     out = {
         "engine": r.engine,
         "camera": None,

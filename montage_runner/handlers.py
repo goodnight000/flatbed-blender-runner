@@ -14,6 +14,7 @@ import mathutils
 
 from . import describe as D
 from . import errors
+from . import loop as L
 from . import render as R
 from . import split as S
 from . import validate as V
@@ -100,6 +101,10 @@ RUNNER_DIR = os.path.dirname(os.path.realpath(__file__))
 # What Blender itself registered at startup (add-ons enabled by --factory-startup).
 BASELINE_HANDLERS = {id(fn) for name in dir(bpy.app.handlers) if isinstance(getattr(bpy.app.handlers, name), list) for fn in getattr(bpy.app.handlers, name)}
 BASELINE_NAMESPACE = set(bpy.app.driver_namespace.keys())
+# The same, as the objects themselves, for a film that asks for one render call (loop.refusals):
+# Blender 5.3 registers no new handler object on a factory reset (probed), so any other object on a
+# list a render runs is the film's, whatever its code or module say.
+BASELINE_OBJECTS = {name: list(getattr(bpy.app.handlers, name)) for name in dir(bpy.app.handlers) if isinstance(getattr(bpy.app.handlers, name), list)}
 FILM_TIMERS = []
 _register_timer = bpy.app.timers.register
 
@@ -489,6 +494,28 @@ def _checked(run):
         return [{"level": "look", "code": "blender_check_failed", "message": "A Montage check failed: %s: %s" % (type(e).__name__, e), "hint": "The image is still right; report this to Montage."}]
 
 
+def _with_refusals(info, found):
+    notes = " ".join(x["message"] for x in found)
+    hints = " ".join(x["hint"] for x in found if x.get("hint"))
+    info["message"] = "%s %s" % (info["message"], notes) if info.get("message") else notes
+    if hints:
+        info["hint"] = "%s %s" % (hints, info["hint"]) if info.get("hint") else hints
+    return info
+
+
+def _delivered_words(got):
+    """What a failed one-call range had written: the daemon keeps none of a failed range's frames, so this never says delivered."""
+    if not got:
+        words = "no film frames had been written"
+    elif len(got) == 1:
+        words = "film frame %d was written before the failure" % got[0]
+    elif got == list(range(got[0], got[-1] + 1)):
+        words = "film frames %d to %d were written before the failure" % (got[0], got[-1])
+    else:
+        words = "film frames %s were written before the failure" % ", ".join(str(x) for x in got)
+    return words + "; no frames from this range were kept"
+
+
 def range_(state, req):
     _need_loaded(state)
     scene = bpy.context.scene
@@ -502,11 +529,86 @@ def range_(state, req):
     saver = R.Saver()
     frames = []
     st = {"seek": 0.0, "evaluate": 0.0, "capture": 0.0}
+    found = []
+    loop = None
     try:
         R.seek(scene, first)
         report = _apply(scene, preset, saver, "range", still=False, full_size=bool(req.get("fullSize")))
-        for k in range(b - a):
-            out = os.path.join(req["outDir"], "f%06d.png" % (a + k))
+        asked = L.asks_one_call(scene)
+        if asked:
+            loop, found, says = _one_call_way(scene, b - a)
+            report["settings"].append(says)
+        if loop is not None and loop["way"] == "one call":
+            frames = _one_call(state, scene, first, b - a, a, req["outDir"], saver, st, loop)
+        else:
+            try:
+                for k in range(b - a):
+                    out = os.path.join(req["outDir"], "f%06d.png" % (a + k))
+                    s, e, c = R.render_frame(scene, first + k, out, saver)
+                    st["seek"] += s
+                    st["evaluate"] += e
+                    st["capture"] += c
+                    if R.written(out) is None:
+                        raise fail("blender_render_failed", "Frame %d rendered but wrote no image." % (a + k), "Check the log tail in this error.", frame=a + k, stage="range")
+                    frames.append(out)
+            except RunnerError as e:
+                if found:
+                    _with_refusals(e.info, found)
+                raise
+            except Exception as e:  # noqa: BLE001 - carry refusal reasons when fallback fails
+                if found:
+                    raise RunnerError(_with_refusals(errors.describe(e, state.roots_for_errors(), "range"), found)) from None
+                raise
+        w, h = D.size_of(scene)
+    finally:
+        saver.restore()
+    out = {"frames": frames, "width": w, "height": h, "preset": report, "stages": {k: _ms(v) for k, v in st.items()}}
+    if loop is not None:
+        out["loop"] = loop
+    if found:
+        out["findings"] = found
+    return out
+
+
+def _runner_handlers():
+    """Each handler list's objects that are Blender's (there when the runner started) or the runner's."""
+    own = {}
+    for name, fns in BASELINE_OBJECTS.items():
+        own[name] = list(fns)
+    for name, fn in (("render_pre", R._pre), ("render_stats", R._stats)):
+        own.setdefault(name, []).append(fn)
+    return own
+
+
+def _one_call_way(scene, n):
+    """For a film that asked for one call (loop.py): ({"way": "one call" or "frames", "reasons": [codes],
+    "firstAlone"?}, findings for the refusals, a settings line)."""
+    engine = scene.render.engine
+    if engine not in L.ONE_CALL_ENGINES:
+        return {"way": "frames", "reasons": ["blender_one_call_engine"]}, [], "a render call per frame: %s renders that way (use_persistent_data is Cycles' way to keep the scene between frames)" % engine
+    if n < 2:
+        return {"way": "frames", "reasons": []}, [], "one frame: a single render"
+    why = L.refusals(scene, bpy.app.handlers, _runner_handlers())
+    if why:
+        found = [{"level": "look", "code": x["code"], "message": 'The film asked for one render call (scene["%s"]), and this range rendered a call per frame instead: %s.' % (L.ONE_CALL_KEY, x["message"]), "hint": x["hint"]} for x in why]
+        return {"way": "frames", "reasons": [x["code"] for x in why]}, found, "a render call per frame although the film asked for one call: %s" % why[0]["message"]
+    # Before Blender's GPU module is set up the loop's first render evaluates subdivision on the CPU
+    # and its later ones on the GPU (R.gpu_ready); rendering the first frame alone sets it up as the
+    # loop's first render did, so one call draws the rest as the loop did.
+    alone = not R.gpu_ready()
+    if alone and n < 3:
+        return {"way": "frames", "reasons": [], "firstAlone": True}, [], "a render call per frame: the first renders alone (Blender's GPU module is not set up yet), which leaves one"
+    says = "the first frame alone (Blender's GPU module is not set up yet), then %d frames in one render call" % (n - 1) if alone else "the %d frames in one render call" % n
+    return {"way": "one call", "reasons": [], "firstAlone": alone}, [], says + ' (scene["%s"])' % L.ONE_CALL_KEY
+
+
+def _one_call(state, scene, first, n, a, out_dir, saver, st, loop):
+    k0 = 1 if loop["firstAlone"] else 0
+    frames = []
+    delivered = []
+    try:
+        for k in range(k0):
+            out = os.path.join(out_dir, "f%06d.png" % (a + k))
             s, e, c = R.render_frame(scene, first + k, out, saver)
             st["seek"] += s
             st["evaluate"] += e
@@ -514,11 +616,38 @@ def range_(state, req):
             if R.written(out) is None:
                 raise fail("blender_render_failed", "Frame %d rendered but wrote no image." % (a + k), "Check the log tail in this error.", frame=a + k, stage="range")
             frames.append(out)
-        w, h = D.size_of(scene)
-    finally:
-        saver.restore()
-    return {"frames": frames, "width": w, "height": h, "preset": report, "stages": {k: _ms(v) for k, v in st.items()}}
-
+            delivered.append(a + k)
+        more, got = R.render_range(scene, first + k0, n - k0, out_dir, a + k0, saver)
+    except R.NamingFailed as e:
+        kept = _delivered_words(delivered + e.delivered)
+        raise fail("blender_render_failed", "Frame %d rendered but its image could not be given its name (%s: %s); %s." % (e.frame, type(e.error).__name__, e.error, kept), "Check that the render folder is writable and has space.", frame=e.frame, stage="range")
+    except R.FramesMissing as e:
+        why = ", ".join(e.result) or "nothing"
+        msg = (
+            "The render call was cancelled before frame %d wrote an image (Blender returned %s)." % (e.missing[0], why)
+            if "CANCELLED" in e.result
+            else "Frame %d rendered but wrote no image (the render call returned %s)." % (e.missing[0], why)
+        )
+        raise fail("blender_render_failed", msg, "Check the log tail in this error.", frame=e.missing[0], stage="range")
+    except R.RenderCancelled as e:
+        why = ", ".join(e.result) or "nothing"
+        msg = (
+            "The render call was cancelled (Blender returned %s) even though every frame file was written." % why
+            if "CANCELLED" in e.result
+            else "The render call did not finish (Blender returned %s) even though every frame file was written." % why
+        )
+        raise fail("blender_render_failed", msg, "Check the log tail in this error.", stage="range")
+    except RunnerError:
+        raise
+    except Exception as e:  # noqa: BLE001 - a render that raises names the first frame it had not written, and no frame when every file was written
+        info = errors.describe(e, state.roots_for_errors(), "range")
+        unwritten = next((a + k for k in range(n) if not os.path.exists(os.path.join(out_dir, "f%06d.png" % (a + k)))), None)
+        if unwritten is not None:
+            info.setdefault("frame", unwritten)
+        raise RunnerError(info) from None
+    for k in st:
+        st[k] += got[k]
+    return frames + more
 
 def exec_(state, req):
     _need_loaded(state)
