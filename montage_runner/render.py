@@ -14,6 +14,7 @@ estimated evaluation is still over budget, drop the costliest objects' subdivisi
 object changed is reported. Measured on Blender 5.2: 150 spheres with Subdivision level 1 cost
 about 9 s of evaluation per render; the cost follows each object's base faces times its level.
 """
+import json
 import os
 import time
 
@@ -498,6 +499,31 @@ def gpu_ready():
     return _renderer() is not None
 
 
+def set_up_gpu():
+    """Set Blender's GPU module up before any frame renders (gpu.init()), as a range's first render
+    sets it up for the frames after it: a range that continues a shot whose earlier frames rendered
+    in another process then draws its first frame as that shot's later frames were drawn, not as a
+    first frame (gpu_ready). Nothing happens where it is set up already or Blender has none."""
+    if not gpu_ready():
+        _renderer(init=True)
+
+
+def hand_over(out_dir, film_frame, src, seconds, device):
+    """Give a finished frame its film name, f<film_frame, 6 digits>.png in out_dir, only once its
+    file is whole: Blender wrote it under another name (src), its seconds go beside it first as
+    f<frame>.json (seek, evaluate and capture together, and the device), and then the frame is
+    renamed into place. The daemon takes a frame by its name alone, as soon as it appears, so a
+    name always means a whole file with its seconds already there; its length goes beside it too, so
+    the daemon can tell a whole file from a cut one. Returns the frame's path."""
+    side = os.path.join(out_dir, "f%06d.json" % film_frame)
+    with open(side + ".tmp", "w") as fh:
+        json.dump({"seconds": round(max(0.0, seconds), 4), "device": device, "bytes": os.path.getsize(src)}, fh)
+    os.replace(side + ".tmp", side)
+    dst = os.path.join(out_dir, "f%06d.png" % film_frame)
+    os.replace(src, dst)
+    return dst
+
+
 class FramesMissing(Exception):
     """One render call ended without an image for every frame of its range."""
 
@@ -526,12 +552,12 @@ class NamingFailed(Exception):
         self.delivered = list(delivered)
 
 
-def render_range(scene, first, n, out_dir, film_first, saver):
+def render_range(scene, first, n, out_dir, film_first, saver, device=None):
     """Render scene frames first .. first + n - 1 in one render(animation=True), as
-    f<film_first + k, 6 digits>.png in out_dir, each given its name as soon as Blender has written it
-    (the daemon counts f*.png for progress, and Blender's "Fra:" lines extend the deadline as they
-    do in the loop). Only for a film that asked (loop.py). The scene's own frame range is never
-    changed; afterwards on success the scene is at the range's last frame, where the loop leaves it,
+    f<film_first + k, 6 digits>.png in out_dir, each handed over as soon as Blender has written it
+    (hand_over: its seconds beside it, then its name; the daemon keeps each f*.png as it appears, and
+    Blender's "Fra:" lines extend the deadline as they do in the loop). Only for a film that asked
+    (loop.py). The scene's own frame range is never changed; afterwards on success the scene is at the range's last frame, where the loop leaves it,
     and on error the scene stays where Blender left it. Returns (paths, stages) with stages summed
     over the frames as the loop sums them: seek (the previous frame's write to render_pre), evaluate
     (render_pre to the first render status) and capture (to the frame's write). Raises NamingFailed
@@ -566,8 +592,9 @@ def render_range(scene, first, n, out_dir, film_first, saver):
         f = sc.frame_current
         if failed:
             return
+        t = clock()
         try:
-            os.replace(r.frame_path(frame=f), target(f))
+            hand_over(out_dir, film_first + f - first, r.frame_path(frame=f), t - last[0], device)
         except Exception as e:  # noqa: BLE001 - Blender prints and drops what a handler raises
             failed.append((film_first + f - first, e))
             # The call cannot be stopped from a handler; with use_overwrite off it skips every frame
@@ -581,7 +608,6 @@ def render_range(scene, first, n, out_dir, film_first, saver):
                     break
             return
         delivered.append(film_first + f - first)
-        t = clock()
         pre = cur.get("pre", last[0])
         stats = cur.get("stats", pre)
         st["seek"] += pre - last[0]

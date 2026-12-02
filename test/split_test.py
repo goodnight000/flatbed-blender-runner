@@ -239,6 +239,23 @@ class SplitSafetyTests(unittest.TestCase):
         r = S.split_safety(scene([ob("Cube", NS(type="SUBSURF", show_render=True))]), handlers, self.blenders)
         self.assertEqual(r, {"safe": True, "reasons": []})
 
+    def test_planted_a_stateful_handler_on_a_render_or_depsgraph_list_and_a_stateful_driver_function_are_each_named(self):
+        # Review of #688, finding 2: a render_pre handler that moved the camera each render scored safe, and its resumed
+        # picture differed by 162 levels. Every list a render runs counts, and so does a function a driver can call.
+        handlers = NS(frame_change_pre=[], render_pre=[drifts, BLENDERS_OWN], depsgraph_update_post=[counts], render_post=[trails], load_post=[])
+        r = S.split_safety(scene([]), handlers, self.blenders, quiet=("load_post",), namespace={"tick": counter(), "pure": spin})
+        self.assertFalse(r["safe"])
+        self.assertEqual([x["code"] for x in r["reasons"]], ["blender_stateful_handler"] * 3 + ["blender_stateful_driver"])
+        self.assertIn("depsgraph_update_post handler (counts)", r["reasons"][0]["message"])
+        self.assertIn("render_post handler (trails)", r["reasons"][1]["message"])
+        self.assertIn("render_pre handler (drifts)", r["reasons"][2]["message"])
+        self.assertIn("driver function 'tick'", r["reasons"][3]["message"])
+
+    def test_clean_pure_render_handlers_and_driver_functions_pass_and_a_list_a_render_never_runs_is_not_read(self):
+        handlers = NS(render_pre=[spin, BLENDERS_OWN], depsgraph_update_pre=[by_index], load_post=[counts], save_pre=[trails])
+        r = S.split_safety(scene([]), handlers, self.blenders, quiet=("load_post", "save_pre"), namespace={"spin": spin, "table": TABLE, "Box": Box})
+        self.assertEqual(r, {"safe": True, "reasons": []})
+
 
 def BLENDERS_OWN(scene, *_a):  # noqa: N802 - stands in for a handler Blender registered (never read)
     global count

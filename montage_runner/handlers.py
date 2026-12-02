@@ -377,6 +377,10 @@ def describe(state, req):
     _need_loaded(state)
     scene = bpy.context.scene
     t0 = time.perf_counter()
+    if req.get("splitOnly"):
+        # Whether its frames render the same apart, and nothing else: no frame is set and nothing is evaluated (a frame change
+        # runs the film's handlers), so asking changes nothing the render after it draws.
+        return {"split": _checked_split(scene), "stages": {"describe": _ms(time.perf_counter() - t0)}}
     if req.get("frame") is not None:
         scene.frame_set(_scene_frame(scene, int(req["frame"])))
     film_frame = scene.frame_current - scene.frame_start
@@ -398,7 +402,8 @@ def describe(state, req):
 def _checked_split(scene):
     """A guard that breaks says the scene is not safe to split, never costs the describe."""
     try:
-        return S.split_safety(scene, bpy.app.handlers, _blenders)
+        namespace = {k: v for k, v in bpy.app.driver_namespace.items() if k not in BASELINE_NAMESPACE}
+        return S.split_safety(scene, bpy.app.handlers, _blenders, quiet=L.QUIET_LISTS, namespace=namespace)
     except Exception as e:  # noqa: BLE001
         return {"safe": False, "reasons": [{"code": "blender_split_check_failed", "message": "Montage could not check whether the scene renders the same in chunks: %s: %s" % (type(e).__name__, e), "hint": "The element renders in one piece; report this to Montage."}]}
 
@@ -504,16 +509,26 @@ def _with_refusals(info, found):
 
 
 def _delivered_words(got):
-    """What a failed one-call range had written: the daemon keeps none of a failed range's frames, so this never says delivered."""
+    """What a failed one-call range had handed over before it failed."""
     if not got:
-        words = "no film frames had been written"
-    elif len(got) == 1:
-        words = "film frame %d was written before the failure" % got[0]
-    elif got == list(range(got[0], got[-1] + 1)):
-        words = "film frames %d to %d were written before the failure" % (got[0], got[-1])
-    else:
-        words = "film frames %s were written before the failure" % ", ".join(str(x) for x in got)
-    return words + "; no frames from this range were kept"
+        return "no film frames had been written"
+    if len(got) == 1:
+        return "film frame %d was written before the failure" % got[0]
+    if got == list(range(got[0], got[-1] + 1)):
+        return "film frames %d to %d were written before the failure" % (got[0], got[-1])
+    return "film frames %s were written before the failure" % ", ".join(str(x) for x in got)
+
+
+def _frame(scene, frame, film_frame, out_dir, saver, st, device):
+    """Render one frame under a name of Blender's own, then hand it over (render.hand_over): its seconds, then its film name."""
+    tmp = os.path.join(out_dir, "w%06d.png" % film_frame)
+    s, e, c = R.render_frame(scene, frame, tmp, saver)
+    st["seek"] += s
+    st["evaluate"] += e
+    st["capture"] += c
+    if R.written(tmp) is None:
+        raise fail("blender_render_failed", "Frame %d rendered but wrote no image." % film_frame, "Check the log tail in this error.", frame=film_frame, stage="range")
+    return R.hand_over(out_dir, film_frame, tmp, s + e + c, device)
 
 
 def range_(state, req):
@@ -533,24 +548,22 @@ def range_(state, req):
     loop = None
     try:
         R.seek(scene, first)
+        # A range that continues a shot whose earlier frames rendered in another process draws its first frame as the shot's later
+        # frames were drawn: Blender's GPU module set up first, as a range's first render sets it up for the frames after it.
+        if req.get("continues"):
+            R.set_up_gpu()
         report = _apply(scene, preset, saver, "range", still=False, full_size=bool(req.get("fullSize")))
+        device = report.get("device")
         asked = L.asks_one_call(scene)
         if asked:
             loop, found, says = _one_call_way(scene, b - a)
             report["settings"].append(says)
         if loop is not None and loop["way"] == "one call":
-            frames = _one_call(state, scene, first, b - a, a, req["outDir"], saver, st, loop)
+            frames = _one_call(state, scene, first, b - a, a, req["outDir"], saver, st, loop, device)
         else:
             try:
                 for k in range(b - a):
-                    out = os.path.join(req["outDir"], "f%06d.png" % (a + k))
-                    s, e, c = R.render_frame(scene, first + k, out, saver)
-                    st["seek"] += s
-                    st["evaluate"] += e
-                    st["capture"] += c
-                    if R.written(out) is None:
-                        raise fail("blender_render_failed", "Frame %d rendered but wrote no image." % (a + k), "Check the log tail in this error.", frame=a + k, stage="range")
-                    frames.append(out)
+                    frames.append(_frame(scene, first + k, a + k, req["outDir"], saver, st, device))
             except RunnerError as e:
                 if found:
                     _with_refusals(e.info, found)
@@ -602,22 +615,15 @@ def _one_call_way(scene, n):
     return {"way": "one call", "reasons": [], "firstAlone": alone}, [], says + ' (scene["%s"])' % L.ONE_CALL_KEY
 
 
-def _one_call(state, scene, first, n, a, out_dir, saver, st, loop):
+def _one_call(state, scene, first, n, a, out_dir, saver, st, loop, device=None):
     k0 = 1 if loop["firstAlone"] else 0
     frames = []
     delivered = []
     try:
         for k in range(k0):
-            out = os.path.join(out_dir, "f%06d.png" % (a + k))
-            s, e, c = R.render_frame(scene, first + k, out, saver)
-            st["seek"] += s
-            st["evaluate"] += e
-            st["capture"] += c
-            if R.written(out) is None:
-                raise fail("blender_render_failed", "Frame %d rendered but wrote no image." % (a + k), "Check the log tail in this error.", frame=a + k, stage="range")
-            frames.append(out)
+            frames.append(_frame(scene, first + k, a + k, out_dir, saver, st, device))
             delivered.append(a + k)
-        more, got = R.render_range(scene, first + k0, n - k0, out_dir, a + k0, saver)
+        more, got = R.render_range(scene, first + k0, n - k0, out_dir, a + k0, saver, device)
     except R.NamingFailed as e:
         kept = _delivered_words(delivered + e.delivered)
         raise fail("blender_render_failed", "Frame %d rendered but its image could not be given its name (%s: %s); %s." % (e.frame, type(e.error).__name__, e.error, kept), "Check that the render folder is writable and has space.", frame=e.frame, stage="range")

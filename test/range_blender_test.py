@@ -1,9 +1,11 @@
 """The runner's range in real Blender (montage_runner/handlers.py range_, render.py render_range,
-loop.py): a film that asks for nothing renders a call per frame with nothing scanned; a film that
-sets scene["montage_one_call"] = True renders an EEVEE or Workbench range in one animation call
-unless a refusal holds; what one call leaves behind on success and on error; a frame with no image,
-one that cannot be named, or a cancelled call; Cycles' final range keeping the film's own persistent
-data; and head-to-head parity with main's runner including handler clean-up. Run inside Blender:
+hand_over, loop.py): a film that asks for nothing renders a call per frame with nothing scanned; a film
+that sets scene["montage_one_call"] = True renders an EEVEE or Workbench range in one animation call
+unless a refusal holds; each frame gets its seconds and then its film name, by a rename, on both ways
+(kept frames); what one call leaves behind on success and on error; a frame with no image, one that
+cannot be named, or a cancelled call; Cycles' final range keeping the film's own persistent data; a
+range that continues a shot drawing its first frame as the whole range did only when asked; and
+head-to-head parity with main's runner including handler clean-up. Run inside Blender:
     blender -b --factory-startup --python-exit-code 1 -P packages/blender-runner/test/range_blender_test.py [-- TestClass ...]
 MONTAGE_RUNNER_DIR names another runner folder to test (main's, for DefaultPathTests and
 CyclesFinalTests). MONTAGE_MAIN_RUNNER_DIR names main's runner folder for MainParityTests.
@@ -88,6 +90,8 @@ def wrapped_blender(*_a):
     pass
 bpy.app.handlers.frame_change_post.append(wrapped_blender)
 """
+# A frame big enough that GPU subdivision draws differently from the CPU's (measured: 3 levels on 6 spheres at 320 x 180).
+BIGGER = "sc.render.resolution_x, sc.render.resolution_y = 320, 180\n"
 STEREO = """sc.render.use_multiview = True
 sc.render.views_format = "STEREO_3D"
 sc.render.image_settings.views_format = "STEREO_3D"
@@ -113,6 +117,16 @@ def diff(p, q):
     """The largest difference in levels between two PNGs, or None when their sizes differ."""
     (a, sa), (b, sb) = pixels(p), pixels(q)
     return None if sa != sb else int(abs(a - b).max())
+
+
+def pngs(d):
+    """The PNG files in a folder, by name (a range's out folder also holds each frame's seconds, f<frame>.json)."""
+    return sorted(n for n in os.listdir(d) if n.endswith(".png"))
+
+
+def seconds_of(d, f):
+    """What the runner wrote beside frame f: its seconds and device."""
+    return json.loads(Path(d, "f%06d.json" % f).read_text())
 
 
 def film(engine, extra=""):
@@ -189,8 +203,10 @@ class Base(unittest.TestCase):
 
 @unittest.skipIf(bpy is None, "needs Blender")
 class DefaultPathTests(Base):
-    """A film that asks for nothing: a render call per frame, as main's runner renders. Both tests
-    run unchanged against main's runner too (MONTAGE_RUNNER_DIR)."""
+    """A film that asks for nothing: a render call per frame, as main's runner renders, each frame
+    handed over once whole (render.hand_over). Against main's runner (MONTAGE_RUNNER_DIR at
+    origin/main before kept frames) the first fails: it rendered each frame at the film's name, so a
+    file there could be half written, and wrote no seconds beside it."""
 
     def test_clean_a_call_per_frame_with_its_own_name_and_the_reply_main_gives(self):
         for engine in ("BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES"):
@@ -199,9 +215,13 @@ class DefaultPathTests(Base):
                 with Calls() as c:
                     r = self.range(2, 6)
                 self.assertEqual(c.calls(), 4)
-                self.assertEqual([f[:2] for f in c.frames()], [(f, "f%06d.png" % f) for f in range(2, 6)])
+                # Blender writes each frame under the runner's own name; the film's name comes only once the file is whole.
+                self.assertEqual([f[:2] for f in c.frames()], [(f, "w%06d.png" % f) for f in range(2, 6)])
                 self.assertEqual(sorted(r), ["frames", "height", "preset", "stages", "width"])
-                self.assertEqual(sorted(os.listdir(self.out)), ["f%06d.png" % f for f in range(2, 6)])
+                self.assertEqual(pngs(self.out), ["f%06d.png" % f for f in range(2, 6)])
+                self.assertEqual(sorted(n for n in os.listdir(self.out) if n.endswith(".json")), ["f%06d.json" % f for f in range(2, 6)])
+                self.assertTrue(all(seconds_of(self.out, f)["seconds"] > 0 for f in range(2, 6)))
+                self.assertEqual(seconds_of(self.out, 2)["device"], r["preset"]["device"])
                 self.assertEqual(bpy.context.scene.frame_current, 5)
 
     def test_clean_repository_films_render_the_default_path_identically_to_a_plain_frame_loop(self):
@@ -214,7 +234,7 @@ class DefaultPathTests(Base):
                     r = self.range(a, b, preset=preset)
                 got_out = self.out
                 self.assertEqual(sorted(r), ["frames", "height", "preset", "stages", "width"])
-                self.assertEqual(sorted(os.listdir(got_out)), ["f%06d.png" % f for f in range(a, b)])
+                self.assertEqual(pngs(got_out), ["f%06d.png" % f for f in range(a, b)])
                 # Reload the same film and run main's exact per-frame loop directly as the reference.
                 self.H.load(self.state, {"root": root, "entry": entry})
                 sc = bpy.context.scene
@@ -226,13 +246,15 @@ class DefaultPathTests(Base):
                         R.seek(sc, first)
                         ref_report = R.apply(sc, preset, saver, still=False, full_size=False)
                         for k in range(b - a):
-                            p = os.path.join(ref_out, "f%06d.png" % (a + k))
+                            # Under the runner's own name, as the range writes it, then the film's.
+                            p = os.path.join(ref_out, "w%06d.png" % (a + k))
                             R.render_frame(sc, first + k, p, saver)
+                            os.replace(p, os.path.join(ref_out, "f%06d.png" % (a + k)))
                     finally:
                         saver.restore()
                 self.assertEqual(got_calls.events, ref_calls.events)
                 self.assertEqual(r["preset"]["settings"], ref_report["settings"])
-                self.assertEqual(sorted(os.listdir(got_out)), sorted(os.listdir(ref_out)))
+                self.assertEqual(pngs(got_out), pngs(ref_out))
                 tol = 2 if sc.render.engine == "CYCLES" or preset == "cycles" else 1
                 for f in range(a, b):
                     self.assertLessEqual(diff(os.path.join(got_out, "f%06d.png" % f), os.path.join(ref_out, "f%06d.png" % f)), tol)
@@ -270,6 +292,36 @@ class RangeTests(Base):
     def way(self, r):
         return r["loop"]["way"], r["loop"]["reasons"]
 
+    def test_clean_each_frame_gets_its_seconds_then_its_film_name_from_the_runners_own_name(self):
+        # A name means a whole file with its seconds beside it: on both ways, each f<frame>.json is in place before its
+        # f<frame>.png, and each PNG comes by a rename from a name of Blender's or the runner's own, never written in place.
+        from montage_runner import render as R
+
+        real = R.os.replace
+        for extra, way in (("", None), (ASK, "one call")):
+            with self.subTest(way=way or "frames"):
+                moves = []
+
+                def watch(src, dst):
+                    moves.append((os.path.basename(src), os.path.basename(dst)))
+                    real(src, dst)
+
+                self.load("BLENDER_EEVEE", extra)
+                R.os.replace = watch
+                try:
+                    r = self.range(4, 8)
+                finally:
+                    R.os.replace = real
+                self.assertEqual((r.get("loop") or {}).get("way"), way)
+                named = [m for m in moves if not m[1].endswith(".tmp")]
+                for f in range(4, 8):
+                    side = [i for i, m in enumerate(named) if m[1] == "f%06d.json" % f]
+                    image = [i for i, m in enumerate(named) if m[1] == "f%06d.png" % f]
+                    self.assertEqual((len(side), len(image)), (1, 1), named)
+                    self.assertLess(side[0], image[0])
+                    self.assertRegex(named[image[0]][0], r"^[wr]\d{6}\.png$")
+                    self.assertGreater(seconds_of(self.out, f)["seconds"], 0)
+                self.assertEqual(pngs(self.out), ["f%06d.png" % f for f in range(4, 8)])
     def test_planted_a_scan_or_gpu_question_before_the_first_frame_would_fail_the_range(self):
         from montage_runner import loop as L
         from montage_runner import render as R
@@ -299,7 +351,8 @@ class RangeTests(Base):
                     self.assertEqual(self.way(one), ("one call", []))
                     self.assertNotIn("findings", one)
                     self.assertEqual([Path(p).name for p in one["frames"]], ["f%06d.png" % f for f in range(a, b)])
-                    self.assertEqual(sorted(os.listdir(self.out)), ["f%06d.png" % f for f in range(a, b)])
+                    self.assertEqual(pngs(self.out), ["f%06d.png" % f for f in range(a, b)])
+                    self.assertTrue(all(seconds_of(self.out, f)["seconds"] > 0 for f in range(a, b)))
                     self.assertEqual((sc.frame_start, sc.frame_end, sc.render.filepath, sc.render.use_overwrite, sc.render.use_placeholder, sc.render.save_output), before)
                     self.assertEqual(sc.frame_current, b - 1)
                     self.assertTrue(any("in one render call" in s for s in one["preset"]["settings"]))
@@ -354,7 +407,9 @@ class RangeTests(Base):
                 self.assertIn("use_multiview", info["message"])
                 self.assertIn('scene["montage_one_call"]', info["message"])
                 self.assertIn("use_multiview", info["hint"])
-                self.assertIn("f000002_L.png", os.listdir(self.out))
+                # Blender wrote its suffixed file under the runner's own name; nothing got the film's name.
+                self.assertIn("w000002_L.png", os.listdir(self.out))
+                self.assertEqual([n for n in pngs(self.out) if n.startswith("f")], [])
         # A refused fallback that fails with a Python exception also carries the refusal's reason.
         self.load(extra=ASK + 'sc.frame_step = 2\n')
         from montage_runner import render as R
@@ -472,13 +527,14 @@ class RangeTests(Base):
         info = e.exception.info
         self.assertEqual((info["code"], info["frame"]), ("blender_render_failed", 12))
         self.assertIn("No space left on device", info["message"])
-        self.assertIn("film frames 10 to 11 were written before the failure; no frames from this range were kept", info["message"])
+        self.assertIn("film frames 10 to 11 were written before the failure", info["message"])
+        self.assertNotIn("kept", info["message"])
         self.assertNotIn("delivered", info["message"])
         self.assertNotIn("not rendered", info["message"])
         # Frames 11 (or 10, when Blender's GPU module was set up) and 12 were written; 13 to 15 were skipped.
         self.assertLessEqual(len(writes), 3)
-        # No placeholder is left for the frames skipped.
-        self.assertEqual(sorted(os.listdir(self.out)), ["f000010.png", "f000011.png", "r000012.png"])
+        # No placeholder is left for the frames skipped, and frame 12 has no film name (its seconds were written first).
+        self.assertEqual(pngs(self.out), ["f000010.png", "f000011.png", "r000012.png"])
 
         # Planted fault: writing a later stop placeholder AND cleaning up an earlier one BOTH fail
         # (e.g. disk full / read-only dir). The runner must keep the first rename error and its frame,
@@ -518,10 +574,10 @@ class RangeTests(Base):
         self.assertNotIn("Read-only file system", info2["message"])
         self.assertNotIn("Permission denied", info2["message"])
         self.assertNotIn("Read-only file system", err_buf.getvalue())
-        self.assertIn("film frames 10 to 11 were written before the failure; no frames from this range were kept", info2["message"])
+        self.assertIn("film frames 10 to 11 were written before the failure", info2["message"])
         self.assertNotIn("not rendered", info2["message"])
         # Delivered frames are only 10 and 11 even if Blender kept writing r000014..r000015.png.
-        self.assertEqual([n for n in sorted(os.listdir(self.out)) if n.startswith("f")], ["f000010.png", "f000011.png"])
+        self.assertEqual([n for n in pngs(self.out) if n.startswith("f")], ["f000010.png", "f000011.png"])
         self.assertEqual(self.way(self.range(10, 13)), ("one call", []))
         self.assertEqual(sc.frame_current, 12)
 
@@ -574,7 +630,7 @@ class RangeTests(Base):
         self.assertEqual((info["code"], info["frame"]), ("blender_render_failed", 12))
         self.assertIn("No space left on device", info["message"])
         self.assertNotIn("could not write a frame of its own", info["message"])
-        self.assertIn("no frames from this range were kept", info["message"])
+        self.assertIn("film frames 10 to 11 were written before the failure", info["message"])
 
         # Clean twin: no rename fails, every frame is written, and then the call raises. The error is
         # Blender's, and it names no frame, since none is known to have failed.
@@ -587,7 +643,7 @@ class RangeTests(Base):
         info2 = e2.exception.info
         self.assertIn("could not write a frame of its own", info2["message"])
         self.assertNotIn("frame", info2)
-        self.assertEqual([n for n in sorted(os.listdir(self.out)) if n.startswith("f")], ["f000010.png", "f000011.png", "f000012.png", "f000013.png"])
+        self.assertEqual([n for n in pngs(self.out) if n.startswith("f")], ["f000010.png", "f000011.png", "f000012.png", "f000013.png"])
         self.assertEqual(self.way(self.range(10, 13)), ("one call", []))
 
     def test_planted_cancelled_call_reports_cancellation_and_errors_leave_frame_where_blender_put_it(self):
@@ -635,7 +691,7 @@ class RangeTests(Base):
         self.assertIn("cancelled", info["message"].lower())
         self.assertIn("CANCELLED", info["message"])
         self.assertNotIn("wrote no image", info["message"])
-        self.assertEqual(sorted(os.listdir(self.out)), ["f000010.png", "f000011.png", "f000012.png", "f000013.png"])
+        self.assertEqual(pngs(self.out), ["f000010.png", "f000011.png", "f000012.png", "f000013.png"])
         self.assertEqual((sc.render.filepath, sc.render.use_overwrite, sc.render.save_output), before)
         self.assertEqual(sc.frame_current, 11)
 
@@ -703,6 +759,8 @@ def child(spec):
     if spec.get("recordCalls"):
         with Calls() as c:
             r = H.range_(st, {"from": spec["from"], "to": spec["to"], "preset": spec.get("preset", "final"), "outDir": spec["out"]})
+        # The runner's own temporary name for a frame (w<frame>.png) is not part of what main's and this runner compare.
+        c.events = [[x.replace("w", "f", 1) if isinstance(x, str) and x.startswith("w") else x for x in e] for e in c.events]
         meta = {
             "replyKeys": sorted(r),
             "settings": r["preset"]["settings"],
@@ -712,7 +770,7 @@ def child(spec):
         }
         Path(spec["out"], "meta.json").write_text(json.dumps(meta))
     else:
-        r = H.range_(st, {"from": spec["from"], "to": spec["to"], "preset": spec.get("preset", "final"), "outDir": spec["out"]})
+        r = H.range_(st, {"from": spec["from"], "to": spec["to"], "preset": spec.get("preset", "final"), "outDir": spec["out"], **({"continues": True} if spec.get("continues") else {})})
     Path(spec["out"], "loop.json").write_text(json.dumps(r.get("loop")))
 
 
@@ -770,6 +828,21 @@ class FreshProcessTests(unittest.TestCase):
             self.assertEqual((loop["way"], loop.get("firstAlone")), ("one call", True))
             self.assertIsNone(json.loads(Path(old, "loop.json").read_text()))
 
+    def test_planted_a_range_that_continues_a_shot_in_a_fresh_process_draws_its_first_frame_as_a_later_frame_only_when_asked(self):
+        # The second go of a shot, frames 3 to 5 in a fresh process, against the same frames of 0 to 5 in one go, for EEVEE
+        # with subdivided meshes on both of the runner's ways (a first go's 0 to 2 start cold as the whole does, so they
+        # match it by construction; keptResume*.engine.test.ts compares all of a shot's frames). Asked to continue, the
+        # second go sets Blender's GPU module up before its first frame, as the first go's first render did, and every frame
+        # matches. Not asked (planted), its first frame is drawn as a first frame, with subdivision on the CPU, and differs
+        # (3 levels at 320 x 180 when measured).
+        for name, extra in (("frames", SPHERES + BIGGER), ("one call", ASK + SPHERES + BIGGER)):
+            root = film("BLENDER_EEVEE", extra)
+            jobs = [{"root": root, "from": 0, "to": 6}, {"root": root, "from": 3, "to": 6, "continues": True}, {"root": root, "from": 3, "to": 6}]
+            whole, cont, cold = spawn_children([dict(j, way="new", out=tempfile.mkdtemp(prefix="cont-")) for j in jobs])
+            with self.subTest(way=name):
+                for f in range(3, 6):
+                    self.assertEqual(diff(self.frame(whole, f), self.frame(cont, f)), 0, "frame %d" % f)
+                self.assertGreater(diff(self.frame(whole, 3), self.frame(cold, 3)), 0)
     def test_clean_a_chunk_rendered_alone_draws_what_the_whole_range_draws(self):
         # Frames 0 to 8 at once, and in chunks 0-3, 4-7 and a one-frame chunk 8, each in its own process:
         # opted-in Workbench and EEVEE, and Cycles with the film's own use_persistent_data = True and a deforming mesh.

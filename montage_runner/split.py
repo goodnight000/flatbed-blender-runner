@@ -5,13 +5,16 @@ A chunk renders from a fresh load at its first frame, so a frame must depend on 
 frame number alone. Two things break that, and each is a reason here:
 - a simulation whose cache is not baked (cloth, soft body, rigid body, fluid, dynamic paint,
   emitted particles, a geometry-nodes simulation zone): Blender steps it from the frames before;
-- a frame-change handler that keeps state between frames: it assigns a global or a variable of
-  the function around it, changes a list, dict, set or object it reaches through those, adds to an
-  attribute (`x.y += ...`), reads a value and then writes the same one back (`x.y = x.y + ...`,
-  through a name or a constant index), reads and writes custom properties, or is a method or
-  callable object whose attributes can hold state.
+- a handler that keeps state between frames, on any list Blender runs around a frame (frame change,
+  depsgraph update, render init, pre, post, write, stats, complete and cancel, the compositor's: every
+  list but those a render never runs, which the caller names), or a function a driver can call from
+  bpy.app.driver_namespace: it assigns a global or a variable of the function around it, changes a
+  list, dict, set or object it reaches through those, adds to an attribute (`x.y += ...`), reads a
+  value and then writes the same one back (`x.y = x.y + ...`, through a name or a constant index),
+  reads and writes custom properties, or is a method or callable object whose attributes can hold state.
 What a handler keeps where this cannot see (a file, a property written under one name and read
 under another) is not found.
+Nothing here sets a frame or evaluates the scene: asking changes nothing a render then draws.
 """
 import collections
 import dis
@@ -19,7 +22,6 @@ import functools
 import types
 
 MUTATORS = frozenset(["append", "extend", "insert", "pop", "popleft", "appendleft", "extendleft", "clear", "update", "setdefault", "add", "remove", "discard", "popitem", "sort", "reverse", "rotate", "__setitem__", "__delitem__", "__iadd__"])
-HANDLER_LISTS = ("frame_change_pre", "frame_change_post")
 SUBSCR_READ = ("BINARY_SUBSCR",)
 _LOADS = ("LOAD_GLOBAL", "LOAD_DEREF", "LOAD_NAME", "LOAD_CLASSDEREF")
 # Where an attribute path starts: a name of any kind (the fused two-local loads push their second name last).
@@ -239,26 +241,34 @@ def unbaked(scene):
     return out
 
 
-def film_handlers(handlers, is_blenders):
-    """The frame-change handlers a film registered: (list name, handler)."""
+def film_handlers(handlers, is_blenders, quiet=()):
+    """The handlers a film registered on every list but `quiet` (those a render never runs): (list name, handler)."""
     out = []
-    for lst in HANDLER_LISTS:
-        for fn in getattr(handlers, lst, ()):
+    for lst in sorted(dir(handlers)):
+        fns = getattr(handlers, lst, None)
+        if lst.startswith("_") or lst in quiet or not isinstance(fns, list):
+            continue
+        for fn in fns:
             if not is_blenders(fn):
                 out.append((lst, fn))
     return out
 
 
-def split_safety(scene, handlers, is_blenders):
-    """{"safe": bool, "reasons": [...]}: whether the scene's frames render the same apart as in one run."""
+def split_safety(scene, handlers, is_blenders, quiet=(), namespace=None):
+    """{"safe": bool, "reasons": [...]}: whether the scene's frames render the same apart as in one run.
+    `namespace`: what the film put in bpy.app.driver_namespace, whose functions a driver may call on every frame."""
     reasons = []
     for obj, what in unbaked(scene):
         r = {"code": "blender_unbaked_simulation", "message": ("%s has %s, not baked, so each frame depends on the frames before it." % (obj, what)) if obj else ("The scene has %s, not baked, so each frame depends on the frames before it." % what), "hint": "Bake it (Physics properties, Bake) or render the element in one piece."}
         if obj:
             r["object"] = obj
         reasons.append(r)
-    for lst, fn in film_handlers(handlers, is_blenders):
+    for lst, fn in film_handlers(handlers, is_blenders, quiet):
         why = handler_state(fn)
         if why:
             reasons.append({"code": "blender_stateful_handler", "message": "A %s handler (%s) keeps state between frames: %s." % (lst, getattr(fn, "__qualname__", repr(fn)), why), "hint": "Compute everything a frame shows from scene.frame_current alone, or render the element in one piece."})
+    for name, fn in sorted((namespace or {}).items(), key=lambda kv: str(kv[0])):
+        why = handler_state(fn) if callable(fn) and not isinstance(fn, type) else None
+        if why:
+            reasons.append({"code": "blender_stateful_driver", "message": "The driver function %r (bpy.app.driver_namespace) keeps state between frames: %s." % (name, why), "hint": "Compute what a driver returns from its inputs and the frame alone, or render the element in one piece."})
     return {"safe": not reasons, "reasons": reasons}
