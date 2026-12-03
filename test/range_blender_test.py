@@ -284,6 +284,73 @@ class CyclesFinalTests(Base):
                     self.range(3, 6, preset="cycles")
                 self.assertEqual([f[2] for f in cycles_range.frames()], [True] * 3)
 
+    def test_planted_and_clean_final_denoising_use_gpu_and_saver_unset_in_blender(self):
+        """Real Blender 5.3.0: is_property_set distinguishes default from explicit False (including across .blend save/open),
+        and Saver.restore unsets unset properties so a draft still or final does not lock later finals onto the CPU."""
+        from unittest.mock import patch
+        from montage_runner import render as R
+
+        self.load("CYCLES", "sc.cycles.use_denoising = True\n")
+        sc = bpy.context.scene
+        self.assertTrue(sc.cycles.use_denoising)
+        self.assertEqual(sc.cycles.denoiser, "OPENIMAGEDENOISE")
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+
+        with patch.dict(os.environ, {"MONTAGE_BLENDER_DEVICE": "OPTIX"}), patch.object(R, "_gpu_devices", return_value=("OPTIX", ["Test GPU"])):
+            # A cycles draft toggles denoising_use_gpu on, then Saver.restore must leave it unset (not authored False).
+            saver = R.Saver()
+            try:
+                R.apply(sc, "cycles", saver, still=True)
+                self.assertTrue(sc.cycles.denoising_use_gpu)
+            finally:
+                saver.restore()
+            self.assertFalse(sc.cycles.denoising_use_gpu)
+            self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+
+            # A final on a required-OptiX worker enables GPU denoising when unset, and restores unset afterward.
+            saver = R.Saver()
+            try:
+                rep = R.apply(sc, "final", saver, still=False)
+                self.assertTrue(sc.cycles.denoising_use_gpu)
+                self.assertIn("OpenImageDenoise requested on the GPU", rep["settings"])
+            finally:
+                saver.restore()
+            self.assertFalse(sc.cycles.denoising_use_gpu)
+            self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+
+            # Clean control: an explicit False is preserved across a cycles draft, final apply, and .blend save/open.
+            sc.cycles.denoising_use_gpu = False
+            self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+            saver = R.Saver()
+            try:
+                R.apply(sc, "cycles", saver, still=True)
+            finally:
+                saver.restore()
+            self.assertFalse(sc.cycles.denoising_use_gpu)
+            self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+
+            saver = R.Saver()
+            try:
+                rep = R.apply(sc, "final", saver, still=False)
+                self.assertFalse(sc.cycles.denoising_use_gpu)
+                self.assertIn("OpenImageDenoise requested on the CPU", rep["settings"])
+            finally:
+                saver.restore()
+            self.assertFalse(sc.cycles.denoising_use_gpu)
+            self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+
+        blend_dir = tempfile.mkdtemp(prefix="denoise-blend-")
+        try:
+            blend = os.path.join(blend_dir, "explicit-false.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=blend)
+            bpy.ops.wm.open_mainfile(filepath=blend)
+            reopened = bpy.context.scene.cycles
+            self.assertFalse(reopened.denoising_use_gpu)
+            self.assertTrue(reopened.is_property_set("denoising_use_gpu"))
+        finally:
+            shutil.rmtree(blend_dir, ignore_errors=True)
+
 
 @unittest.skipIf(bpy is None, "needs Blender")
 class RangeTests(Base):

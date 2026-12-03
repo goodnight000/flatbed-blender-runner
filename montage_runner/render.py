@@ -50,6 +50,18 @@ FACE_LEVEL_S = 50e-6
 DRAFT_BUDGET_S = 0.15
 
 
+def _property_is_set(obj, attr):
+    """Whether an RNA property was explicitly assigned (not left at Blender's default).
+    Returns True when the object cannot answer, so we never override a film's choice on a guess."""
+    fn = getattr(obj, "is_property_set", None)
+    if fn is None:
+        return True
+    try:
+        return bool(fn(attr))
+    except TypeError:
+        return True
+
+
 class Saver:
     """Records every attribute it changes and puts them back, newest first."""
 
@@ -60,15 +72,18 @@ class Saver:
         old = getattr(obj, attr)
         if old == value:
             return False
-        self.items.append((obj, attr, old.copy() if hasattr(old, "copy") else old))
+        self.items.append((obj, attr, old.copy() if hasattr(old, "copy") else old, _property_is_set(obj, attr)))
         setattr(obj, attr, value)
         return True
 
     def restore(self):
         while self.items:
-            obj, attr, old = self.items.pop()
+            obj, attr, old, was_set = self.items.pop()
             try:
-                setattr(obj, attr, old)
+                if not was_set and hasattr(obj, "property_unset"):
+                    obj.property_unset(attr)
+                else:
+                    setattr(obj, attr, old)
             except Exception:  # noqa: BLE001 - restore everything we can
                 pass
 
@@ -347,33 +362,37 @@ def ensure_device(scene, saver, report):
     want = required_device()
     r = scene.render
     if r.engine == "CYCLES":
+        c = scene.cycles
         if want is None:
-            if scene.cycles.device == "GPU":
+            if c.device == "GPU":
                 kind, names = _gpu_devices()
                 report["settings"].append("Cycles on %s" % kind if kind else "Cycles asked for the GPU but none was found: CPU")
                 report["device"] = "Cycles %s" % (kind or "CPU")
             else:
                 report["device"] = "Cycles CPU"
-            return
-        if want == "CPU":
-            saver.set(scene.cycles, "device", "CPU")
-            saver.set(scene.cycles, "denoising_use_gpu", False)
+        elif want == "CPU":
+            saver.set(c, "device", "CPU")
+            saver.set(c, "denoising_use_gpu", False)
             report["device"] = "Cycles CPU"
-            return
-        if want != "OPTIX" and scene.cycles.shading_system:
-            raise DeviceUnavailable(
-                "This worker must render Cycles on %s, which cannot run this scene's OSL; the render was refused rather than run on the CPU." % want,
-                "Restart the Montage daemon with MONTAGE_BLENDER_DEVICE=CPU, or remove the scene's OSL shaders and camera.",
-            )
-        kind, names = _gpu_devices(only=want)
-        if kind is None:
-            raise DeviceUnavailable(
-                "This worker must render Cycles on %s and Blender found no %s device; the render was refused rather than run on the CPU." % (want, want),
-                "The GPU worker's driver or Blender cannot see the GPU: check nvidia-smi on the image and that bwrap binds /dev/nvidia* (docs/CLOUD.md).",
-            )
-        saver.set(scene.cycles, "device", "GPU")
-        report["settings"].append("Cycles on %s" % kind)
-        report["device"] = "Cycles %s (%s)" % (kind, ", ".join(names))
+        else:
+            if want != "OPTIX" and c.shading_system:
+                raise DeviceUnavailable(
+                    "This worker must render Cycles on %s, which cannot run this scene's OSL; the render was refused rather than run on the CPU." % want,
+                    "Restart the Montage daemon with MONTAGE_BLENDER_DEVICE=CPU, or remove the scene's OSL shaders and camera.",
+                )
+            kind, names = _gpu_devices(only=want)
+            if kind is None:
+                raise DeviceUnavailable(
+                    "This worker must render Cycles on %s and Blender found no %s device; the render was refused rather than run on the CPU." % (want, want),
+                    "The GPU worker's driver or Blender cannot see the GPU: check nvidia-smi on the image and that bwrap binds /dev/nvidia* (docs/CLOUD.md).",
+                )
+            saver.set(c, "device", "GPU")
+            if report.get("name") == "final" and c.use_denoising and c.denoiser == "OPENIMAGEDENOISE" and not _property_is_set(c, "denoising_use_gpu"):
+                saver.set(c, "denoising_use_gpu", True)
+            report["settings"].append("Cycles on %s" % kind)
+            report["device"] = "Cycles %s (%s)" % (kind, ", ".join(names))
+        if report.get("name") == "final" and c.use_denoising and c.denoiser == "OPENIMAGEDENOISE":
+            report["settings"].append("OpenImageDenoise requested on the %s" % ("GPU" if c.denoising_use_gpu else "CPU"))
         return
     ren = _renderer(init=want is not None and want != "CPU")
     label = "EEVEE" if r.engine.startswith("BLENDER_EEVEE") else "Workbench" if r.engine == "BLENDER_WORKBENCH" else r.engine

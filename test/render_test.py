@@ -22,15 +22,45 @@ class Preferences:
         self.devices = [NS(type=k, name=name, use=False) for k, name in self.available]
 
 
+class FakeCycles:
+    """Blender's scene.cycles PropertyGroup: tracks which properties were explicitly assigned."""
+
+    def __init__(self, defaults, assigned=()):
+        object.__setattr__(self, "_defaults", dict(defaults))
+        object.__setattr__(self, "_set", {k: defaults[k] for k in assigned})
+
+    def __getattr__(self, name):
+        s = object.__getattribute__(self, "_set")
+        if name in s:
+            return s[name]
+        d = object.__getattribute__(self, "_defaults")
+        if name in d:
+            return d[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        object.__getattribute__(self, "_set")[name] = value
+
+    def is_property_set(self, name):
+        return name in object.__getattribute__(self, "_set")
+
+    def property_unset(self, name):
+        object.__getattribute__(self, "_set").pop(name, None)
+
+
 def scene(osl=False):
-    cycles = NS(
-        device="CPU", shading_system=osl, samples=1, max_bounces=1,
-        diffuse_bounces=1, glossy_bounces=1, transmission_bounces=1,
-        transparent_max_bounces=1, volume_bounces=0, use_adaptive_sampling=False,
-        adaptive_threshold=0.01, adaptive_min_samples=0, use_denoising=False,
-        denoiser="OPENIMAGEDENOISE", denoising_use_gpu=False,
-        denoising_quality="HIGH", denoising_prefilter="ACCURATE",
-        caustics_reflective=False, caustics_refractive=False, sample_clamp_indirect=0,
+    cycles = FakeCycles(
+        dict(
+            device="CPU", shading_system=osl, samples=1, max_bounces=1,
+            diffuse_bounces=1, glossy_bounces=1, transmission_bounces=1,
+            transparent_max_bounces=1, volume_bounces=0, use_adaptive_sampling=False,
+            adaptive_threshold=0.01, adaptive_min_samples=0, use_denoising=False,
+            denoiser="OPENIMAGEDENOISE", denoising_use_gpu=False,
+            denoising_quality="HIGH", denoising_prefilter="ACCURATE",
+            denoising_input_passes="RGB_ALBEDO_NORMAL",
+            caustics_reflective=False, caustics_refractive=False, sample_clamp_indirect=0,
+        ),
+        assigned=("shading_system",) if osl else (),
     )
     return NS(
         render=NS(
@@ -251,6 +281,173 @@ class RendererTests(unittest.TestCase):
     def test_planted_a_software_renderer_after_init_is_refused(self):
         with self.assertRaisesRegex(self.R.DeviceUnavailable, "llvmpipe"):
             self.eevee(FakeGpu(vendor="Mesa", renderer="llvmpipe (LLVM 15.0.7, 256 bits)"))
+
+
+class FinalDenoiseTests(unittest.TestCase):
+    """On a required-GPU worker, a Cycles final denoises with OpenImageDenoise on the GPU unless the script chose otherwise."""
+
+    def setUp(self):
+        RenderDeviceTests.setUp(self)
+        self.prefs.available = [("OPTIX", "NVIDIA L4")]
+
+    tearDown = RenderDeviceTests.tearDown
+
+    def apply(self, sc, preset="final", device="OPTIX", still=True):
+        with patch.dict(os.environ, {"MONTAGE_BLENDER_DEVICE": device}):
+            return self.R.apply(sc, preset, self.saver, still=still)
+
+    def cycles_scene(self):
+        sc = scene()
+        sc.cycles.use_denoising = True
+        sc.cycles.samples = 64
+        sc.cycles.max_bounces = 12
+        sc.cycles.diffuse_bounces = 4
+        sc.cycles.glossy_bounces = 4
+        sc.cycles.transmission_bounces = 12
+        sc.cycles.transparent_max_bounces = 8
+        sc.cycles.volume_bounces = 2
+        sc.cycles.denoising_quality = "HIGH"
+        sc.cycles.denoising_prefilter = "ACCURATE"
+        sc.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+        sc.render.use_persistent_data = True
+        return sc
+
+    def test_planted_required_optix_final_with_unset_oidn_enables_gpu_and_restores_unset(self):
+        for still in (True, False):
+            with self.subTest(still=still):
+                sc = self.cycles_scene()
+                self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+                report = self.apply(sc, still=still)
+                self.assertEqual(sc.cycles.device, "GPU")
+                self.assertTrue(sc.cycles.denoising_use_gpu)
+                self.assertIn("OpenImageDenoise requested on the GPU", report["settings"])
+                # Nothing else of the film's choice moves.
+                self.assertEqual(sc.cycles.denoiser, "OPENIMAGEDENOISE")
+                self.assertEqual(sc.cycles.denoising_quality, "HIGH")
+                self.assertEqual(sc.cycles.denoising_prefilter, "ACCURATE")
+                self.assertEqual(sc.cycles.denoising_input_passes, "RGB_ALBEDO_NORMAL")
+                self.assertEqual(sc.cycles.samples, 64)
+                self.assertEqual(
+                    (sc.cycles.max_bounces, sc.cycles.diffuse_bounces, sc.cycles.glossy_bounces,
+                     sc.cycles.transmission_bounces, sc.cycles.transparent_max_bounces, sc.cycles.volume_bounces),
+                    (12, 4, 4, 12, 8, 2),
+                )
+                self.assertTrue(sc.render.use_persistent_data)
+                self.saver.restore()
+                self.assertFalse(sc.cycles.denoising_use_gpu)
+                self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+                # A second final in the same Blender process still denoises on the GPU.
+                report2 = self.apply(sc, still=still)
+                self.assertTrue(sc.cycles.denoising_use_gpu)
+                self.assertIn("OpenImageDenoise requested on the GPU", report2["settings"])
+                self.saver.restore()
+                self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+
+    def test_planted_cycles_draft_before_final_leaves_unset_denoising_use_gpu_unset(self):
+        sc = self.cycles_scene()
+        self.apply(sc, preset="cycles")
+        self.assertTrue(sc.cycles.denoising_use_gpu)
+        self.saver.restore()
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+        report = self.apply(sc, preset="final")
+        self.assertTrue(sc.cycles.denoising_use_gpu)
+        self.assertIn("OpenImageDenoise requested on the GPU", report["settings"])
+
+    def test_clean_explicit_false_stays_cpu_even_after_cycles_draft(self):
+        sc = self.cycles_scene()
+        sc.cycles.denoising_use_gpu = False
+        self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+        self.apply(sc, preset="cycles")
+        self.saver.restore()
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+        report = self.apply(sc, preset="final")
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertIn("OpenImageDenoise requested on the CPU", report["settings"])
+        self.assertNotIn("OpenImageDenoise requested on the GPU", report["settings"])
+        self.saver.restore()
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+
+    def test_clean_explicit_true_stays_gpu_and_authored(self):
+        sc = self.cycles_scene()
+        sc.cycles.denoising_use_gpu = True
+        report = self.apply(sc, preset="final")
+        self.assertTrue(sc.cycles.denoising_use_gpu)
+        self.assertIn("OpenImageDenoise requested on the GPU", report["settings"])
+        self.saver.restore()
+        self.assertTrue(sc.cycles.denoising_use_gpu)
+        self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+
+    def test_clean_denoising_off_is_untouched(self):
+        sc = scene()
+        report = self.apply(sc, preset="final")
+        self.assertFalse(sc.cycles.use_denoising)
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+        self.assertFalse(any("OpenImageDenoise" in s for s in report["settings"]))
+
+    def test_clean_optix_denoiser_is_left_alone(self):
+        sc = self.cycles_scene()
+        sc.cycles.denoiser = "OPTIX"
+        report = self.apply(sc, preset="final")
+        self.assertEqual(sc.cycles.denoiser, "OPTIX")
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+        self.assertFalse(any("OpenImageDenoise" in s for s in report["settings"]))
+
+    def test_clean_eevee_and_workbench_are_untouched(self):
+        for engine in ("BLENDER_EEVEE", "BLENDER_WORKBENCH"):
+            with self.subTest(engine=engine):
+                sc = self.cycles_scene()
+                sc.render.engine = engine
+                with patch.dict(sys.modules, {"gpu": FakeGpu(ready=True)}):
+                    report = self.apply(sc, preset="final")
+                self.assertFalse(sc.cycles.denoising_use_gpu)
+                self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+                self.assertFalse(any("OpenImageDenoise" in s for s in report["settings"]))
+
+    def test_clean_required_cpu_keeps_oidn_on_cpu_and_restores(self):
+        for explicit in (None, True):
+            with self.subTest(explicit=explicit):
+                sc = self.cycles_scene()
+                if explicit is not None:
+                    sc.cycles.denoising_use_gpu = explicit
+                report = self.apply(sc, preset="final", device="CPU")
+                self.assertEqual(sc.cycles.device, "CPU")
+                self.assertFalse(sc.cycles.denoising_use_gpu)
+                self.assertIn("OpenImageDenoise requested on the CPU", report["settings"])
+                self.saver.restore()
+                if explicit is None:
+                    self.assertFalse(sc.cycles.denoising_use_gpu)
+                    self.assertFalse(sc.cycles.is_property_set("denoising_use_gpu"))
+                else:
+                    self.assertTrue(sc.cycles.denoising_use_gpu)
+                    self.assertTrue(sc.cycles.is_property_set("denoising_use_gpu"))
+
+    def test_clean_no_required_device_leaves_denoising_use_gpu_unchanged(self):
+        for explicit, expected in ((None, "CPU"), (True, "GPU")):
+            with self.subTest(explicit=explicit):
+                sc = self.cycles_scene()
+                sc.cycles.device = "GPU"
+                if explicit is not None:
+                    sc.cycles.denoising_use_gpu = explicit
+                report = self.apply(sc, preset="final", device="")
+                self.assertEqual(sc.cycles.denoising_use_gpu, bool(explicit))
+                self.assertEqual(sc.cycles.is_property_set("denoising_use_gpu"), explicit is not None)
+                self.assertIn("OpenImageDenoise requested on the %s" % expected, report["settings"])
+                self.saver.restore()
+
+    def test_planted_object_without_is_property_set_is_never_overridden(self):
+        sc = scene()
+        sc.cycles = NS(
+            device="CPU", shading_system=False, use_denoising=True,
+            denoiser="OPENIMAGEDENOISE", denoising_use_gpu=False,
+        )
+        report = self.apply(sc, preset="final")
+        self.assertFalse(sc.cycles.denoising_use_gpu)
+        self.assertIn("OpenImageDenoise requested on the CPU", report["settings"])
 
 
 if __name__ == "__main__":
