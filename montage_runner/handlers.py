@@ -6,6 +6,7 @@ import builtins
 import importlib
 import os
 import random
+import shutil
 import sys
 import time
 
@@ -14,6 +15,7 @@ import mathutils
 
 from . import describe as D
 from . import errors
+from . import hold as HOLD
 from . import loop as L
 from . import render as R
 from . import split as S
@@ -531,6 +533,44 @@ def _frame(scene, frame, film_frame, out_dir, saver, st, device):
     return R.hand_over(out_dir, film_frame, tmp, s + e + c, device)
 
 
+def _held(out_dir, film_frame, before, device):
+    """Hand frame `film_frame` over as a copy of the frame before (`before`, already handed over), or None when it cannot be copied."""
+    t0 = time.perf_counter()
+    tmp = os.path.join(out_dir, "w%06d.png" % film_frame)
+    try:
+        shutil.copyfile(before, tmp)
+    except OSError:
+        return None
+    return R.hand_over(out_dir, film_frame, tmp, time.perf_counter() - t0, device)
+
+
+def _range_holds(scene):
+    """Which frames of a per-frame range may copy the frame before (hold.py), from the scene as the preset left it."""
+    namespace = {k: v for k, v in bpy.app.driver_namespace.items() if k not in BASELINE_NAMESPACE}
+    return HOLD.Holds.of(scene, bpy.data, bpy.app.handlers, _runner_handlers(), quiet=L.QUIET_LISTS, namespace=namespace, timers=list(FILM_TIMERS))
+
+
+def _frames(scene, first, a, n, out_dir, saver, st, device, from_k):
+    """A call per frame; from frame `from_k` of the range on, a frame hold.py proves draws what the frame before drew is a copy
+    of it. The scene is read for that only once the frames before `from_k` have rendered, so a range's first frame starts as soon
+    as it always did. Returns (paths, copies)."""
+    frames = []
+    held = 0
+    holds = None
+    for k in range(n):
+        path = None
+        if k == from_k:
+            holds = _range_holds(scene)
+        if holds is not None and holds.same(first + k - 1, first + k):
+            path = _held(out_dir, a + k, frames[-1], device)
+        if path is None:
+            path = _frame(scene, first + k, a + k, out_dir, saver, st, device)
+        else:
+            held += 1
+        frames.append(path)
+    return frames, held
+
+
 def range_(state, req):
     _need_loaded(state)
     scene = bpy.context.scene
@@ -546,6 +586,7 @@ def range_(state, req):
     st = {"seek": 0.0, "evaluate": 0.0, "capture": 0.0}
     found = []
     loop = None
+    held = 0
     try:
         R.seek(scene, first)
         # A range that continues a shot whose earlier frames rendered in another process draws its first frame as the shot's later
@@ -562,8 +603,12 @@ def range_(state, req):
             frames = _one_call(state, scene, first, b - a, a, req["outDir"], saver, st, loop, device)
         else:
             try:
-                for k in range(b - a):
-                    frames.append(_frame(scene, first + k, a + k, req["outDir"], saver, st, device))
+                # The range's first frame is copied only where a range that continues set Blender's GPU module up before it, as
+                # its later frames are drawn (render.gpu_ready); otherwise the first copy can be of its second frame.
+                frames, held = _frames(scene, first, a, b - a, req["outDir"], saver, st, device, 1 if req.get("continues") else 2)
+                # Where the loop leaves the scene: at the range's last frame, even when that frame was a copy.
+                if held and scene.frame_current != first + (b - a) - 1:
+                    scene.frame_set(first + (b - a) - 1)
             except RunnerError as e:
                 if found:
                     _with_refusals(e.info, found)
@@ -580,6 +625,8 @@ def range_(state, req):
         out["loop"] = loop
     if found:
         out["findings"] = found
+    if held:
+        out["held"] = held
     return out
 
 

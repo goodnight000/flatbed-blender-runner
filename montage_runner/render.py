@@ -63,20 +63,38 @@ def _property_is_set(obj, attr):
 
 
 class Saver:
-    """Records every attribute it changes and puts them back, newest first."""
+    """Records every attribute it changes and puts them back, newest first. An attribute set again
+    (a range's output path, once per frame) keeps its one record of the value from before the first
+    set, so a long range does not grow the list and restore still puts the original back."""
 
     def __init__(self):
         self.items = []
+        self._recorded = set()
+
+    def _seen(self, obj, attr):
+        try:
+            return (obj, attr) in self._recorded
+        except TypeError:  # an unhashable stand-in (tests): look it up by identity
+            return any(o is obj and a == attr for o, a, _old, _set in self.items)
+
+    def _remember(self, obj, attr):
+        try:
+            self._recorded.add((obj, attr))
+        except TypeError:
+            pass
 
     def set(self, obj, attr, value):
         old = getattr(obj, attr)
         if old == value:
             return False
-        self.items.append((obj, attr, old.copy() if hasattr(old, "copy") else old, _property_is_set(obj, attr)))
+        if not self._seen(obj, attr):
+            self.items.append((obj, attr, old.copy() if hasattr(old, "copy") else old, _property_is_set(obj, attr)))
+            self._remember(obj, attr)
         setattr(obj, attr, value)
         return True
 
     def restore(self):
+        self._recorded.clear()
         while self.items:
             obj, attr, old, was_set = self.items.pop()
             try:
@@ -267,9 +285,36 @@ def _renderer(init=False):
     return None
 
 
+GPU_KINDS = ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI")
+# What _gpu_devices found, by the kind asked for ("" for any), once per runner process: GPUs do not come and go while a
+# runner lives. A load's factory reset puts Cycles' preferences back, so a found kind is selected again on every call.
+_FOUND = {}
+
+
 def _gpu_devices(only=None):
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    for kind in (only,) if only else ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"):
+    key = only or ""
+    if key not in _FOUND:
+        kind, names = _probe_devices(prefs, only)
+        _FOUND[key] = (kind, tuple(names))
+        return kind, names
+    kind, names = _FOUND[key]
+    if kind is not None:
+        _select_devices(prefs, kind)
+    return kind, list(names)
+
+
+def _select_devices(prefs, kind):
+    """Use the devices of `kind` and no other, listing them again only when a factory reset emptied the list."""
+    prefs.compute_device_type = kind
+    if not any(d.type == kind for d in prefs.devices):
+        prefs.get_devices()
+    for d in prefs.devices:
+        d.use = d.type == kind
+
+
+def _probe_devices(prefs, only):
+    for kind in (only,) if only else GPU_KINDS:
         try:
             prefs.compute_device_type = kind
         except TypeError:

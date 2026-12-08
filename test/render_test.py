@@ -450,5 +450,77 @@ class FinalDenoiseTests(unittest.TestCase):
         self.assertIn("OpenImageDenoise requested on the CPU", report["settings"])
 
 
+class SaverTests(unittest.TestCase):
+    """A range sets its output path once per frame: one record, and restore still puts the film's own value back."""
+
+    setUp = RenderDeviceTests.setUp
+
+    def test_clean_a_path_set_once_per_frame_keeps_one_record_and_restores_the_original(self):
+        sc = scene()
+        sc.render.filepath = "//film/"
+        saver = self.R.Saver()
+        for f in range(240):
+            saver.set(sc.render, "filepath", "/out/w%06d.png" % f)
+        self.assertEqual(len(saver.items), 1)
+        self.assertEqual(sc.render.filepath, "/out/w000239.png")
+        saver.restore()
+        self.assertEqual(sc.render.filepath, "//film/")
+        self.assertEqual(saver.items, [])
+
+    def test_clean_a_hashable_property_group_keeps_one_record_and_its_unset_state(self):
+        sc = scene()
+        saver = self.R.Saver()
+        for v in (4, 8, 16):
+            self.assertTrue(saver.set(sc.cycles, "samples", v))
+        self.assertFalse(saver.set(sc.cycles, "samples", 16))
+        self.assertEqual(len(saver.items), 1)
+        saver.restore()
+        self.assertEqual(sc.cycles.samples, 1)
+        self.assertFalse(sc.cycles.is_property_set("samples"))
+
+    def test_clean_after_restore_a_new_set_is_recorded_again(self):
+        sc = scene()
+        saver = self.R.Saver()
+        saver.set(sc.render, "resolution_percentage", 50)
+        saver.restore()
+        saver.set(sc.render, "resolution_percentage", 25)
+        self.assertEqual(len(saver.items), 1)
+        saver.restore()
+        self.assertEqual(sc.render.resolution_percentage, 100)
+
+
+class DeviceCacheTests(unittest.TestCase):
+    """Devices are probed once per runner process; each later call selects the found kind again (a load's factory reset clears it)."""
+
+    setUp = RenderDeviceTests.setUp
+    tearDown = RenderDeviceTests.tearDown
+
+    def test_clean_a_second_render_does_not_probe_every_kind_again(self):
+        self.prefs.available = [("CUDA", "Test NVIDIA GPU")]
+        self.assertEqual(self.R._gpu_devices(), ("CUDA", ["Test NVIDIA GPU"]))
+        probes = len(self.prefs.probes)
+        self.assertEqual(self.prefs.probes, ["METAL", "OPTIX", "CUDA"])
+        # A factory reset: the preferences forget the kind and the device list.
+        self.prefs.compute_device_type, self.prefs.devices = "NONE", []
+        self.assertEqual(self.R._gpu_devices(), ("CUDA", ["Test NVIDIA GPU"]))
+        self.assertEqual(self.prefs.compute_device_type, "CUDA")
+        self.assertEqual([(d.name, d.use) for d in self.prefs.devices], [("Test NVIDIA GPU", True)])
+        self.assertEqual(len(self.prefs.probes), probes + 1)
+        # Devices still listed: nothing is listed again.
+        self.R._gpu_devices()
+        self.assertEqual(len(self.prefs.probes), probes + 1)
+
+    def test_planted_no_gpu_is_remembered_and_a_required_gpu_is_still_refused(self):
+        self.prefs.available = []
+        self.assertEqual(self.R._gpu_devices(), (None, []))
+        self.assertEqual(self.R._gpu_devices(), (None, []))
+        self.assertEqual(len(self.prefs.probes), len(self.R.GPU_KINDS))
+        for _ in range(2):
+            with self.assertRaisesRegex(self.R.DeviceUnavailable, "no OPTIX device"):
+                self.apply(scene(), device="OPTIX")
+
+    apply = RenderDeviceTests.apply
+
+
 if __name__ == "__main__":
     unittest.main()
