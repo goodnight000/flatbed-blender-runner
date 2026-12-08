@@ -215,11 +215,23 @@ def shot(width=1920, height=1080, fps=24, frames=96, engine="eevee", samples=64,
     if eng == "BLENDER_EEVEE":
         sc.eevee.taa_render_samples = samples
     elif eng == "CYCLES":
-        sc.cycles.samples = samples
-        sc.cycles.use_denoising = True
+        c = sc.cycles
+        c.samples = samples
+        c.use_adaptive_sampling = True
+        c.adaptive_threshold = 0.02
+        c.max_bounces = 4
+        c.diffuse_bounces = 2
+        c.glossy_bounces = 2
+        c.transmission_bounces = 4
+        c.transparent_max_bounces = 4
+        c.volume_bounces = 0
+        c.caustics_reflective = False
+        c.caustics_refractive = False
+        c.use_denoising = True
+        r.use_persistent_data = True
     r.film_transparent = transparent
     sc.view_settings.view_transform = "AgX"
-    _raw([sc, r], raw)
+    _raw([sc, r, sc.cycles if eng == "CYCLES" else None], raw)
     return sc
 
 

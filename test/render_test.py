@@ -449,6 +449,52 @@ class FinalDenoiseTests(unittest.TestCase):
         self.assertFalse(sc.cycles.denoising_use_gpu)
         self.assertIn("OpenImageDenoise requested on the CPU", report["settings"])
 
+    def test_clean_final_animation_enables_persistent_data_when_unset_and_restores(self):
+        sc = self.cycles_scene()
+        sc.render = FakeCycles(dict(engine="CYCLES", resolution_x=64, resolution_y=36, resolution_percentage=100, use_persistent_data=False, use_motion_blur=False, film_transparent=False, image_settings=sc.render.image_settings))
+        self.assertFalse(sc.render.is_property_set("use_persistent_data"))
+        report = self.apply(sc, preset="final", still=False)
+        self.assertTrue(sc.render.use_persistent_data)
+        self.assertIn("persistent scene data across animation frames", report["settings"])
+        self.saver.restore()
+        self.assertFalse(sc.render.use_persistent_data)
+        self.assertFalse(sc.render.is_property_set("use_persistent_data"))
+
+    def test_clean_final_still_and_explicit_false_keep_persistent_data_off(self):
+        sc_still = self.cycles_scene()
+        sc_still.render = FakeCycles(dict(engine="CYCLES", resolution_x=64, resolution_y=36, resolution_percentage=100, use_persistent_data=False, use_motion_blur=False, film_transparent=False, image_settings=sc_still.render.image_settings))
+        self.apply(sc_still, preset="final", still=True)
+        self.assertFalse(sc_still.render.use_persistent_data)
+
+        sc_explicit = self.cycles_scene()
+        sc_explicit.render = FakeCycles(dict(engine="CYCLES", resolution_x=64, resolution_y=36, resolution_percentage=100, use_persistent_data=False, use_motion_blur=False, film_transparent=False, image_settings=sc_explicit.render.image_settings), assigned=("use_persistent_data",))
+        self.apply(sc_explicit, preset="final", still=False)
+        self.assertFalse(sc_explicit.render.use_persistent_data)
+
+    def test_clean_scene_shot_cycles_defaults_and_raw_override(self):
+        sc = self.cycles_scene()
+        sc.cycles = FakeCycles(dict(samples=1, use_adaptive_sampling=False, adaptive_threshold=0.01, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_max_bounces=8, volume_bounces=2, caustics_reflective=True, caustics_refractive=True, use_denoising=False))
+        sc.render = NS(resolution_x=64, resolution_y=36, resolution_percentage=100, fps=24, fps_base=1.0, engine="BLENDER_EEVEE", film_transparent=False, use_persistent_data=False)
+        sc.frame_start, sc.frame_end = 0, 95
+        sc.view_settings = NS(view_transform="Standard")
+        bpy = NS(context=NS(scene=sc))
+        mathutils = NS(Euler=object, Matrix=object, Vector=object, noise=NS())
+        path = Path(__file__).resolve().parents[1] / "montage" / "scene.py"
+        spec = importlib.util.spec_from_file_location("montage.scene", path)
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"bpy": bpy, "bmesh": NS(), "mathutils": mathutils, "montage": NS(rgba=lambda x: x)}):
+            spec.loader.exec_module(mod)
+        mod.shot(engine="cycles", samples=48, adaptive_threshold=0.015)
+        self.assertEqual(sc.render.engine, "CYCLES")
+        self.assertEqual(sc.cycles.samples, 48)
+        self.assertTrue(sc.cycles.use_adaptive_sampling)
+        self.assertEqual(sc.cycles.adaptive_threshold, 0.015)
+        self.assertEqual((sc.cycles.max_bounces, sc.cycles.diffuse_bounces, sc.cycles.glossy_bounces, sc.cycles.transmission_bounces, sc.cycles.transparent_max_bounces, sc.cycles.volume_bounces), (4, 2, 2, 4, 4, 0))
+        self.assertFalse(sc.cycles.caustics_reflective)
+        self.assertFalse(sc.cycles.caustics_refractive)
+        self.assertTrue(sc.cycles.use_denoising)
+        self.assertTrue(sc.render.use_persistent_data)
+
 
 class SaverTests(unittest.TestCase):
     """A range sets its output path once per frame: one record, and restore still puts the film's own value back."""

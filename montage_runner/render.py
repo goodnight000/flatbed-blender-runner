@@ -463,6 +463,9 @@ def apply(scene, name, saver, still=True, full_size=False):
         saver.set(im, "color_mode", "RGBA" if r.film_transparent else "RGB")
         saver.set(im, "color_depth", "8")
         report["settings"].append("the script's own engine (%s), samples and size (%d%%)" % (r.engine, r.resolution_percentage))
+        if r.engine == "CYCLES" and not still and not _property_is_set(r, "use_persistent_data"):
+            saver.set(r, "use_persistent_data", True)
+            report["settings"].append("persistent scene data across animation frames")
         ensure_device(scene, saver, report)
         return report
     if name == "fast":
